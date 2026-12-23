@@ -1,4 +1,4 @@
-// components/IntakeCard.tsx
+// apps/web_intake/components/IntakeCard.tsx
 'use client';
 
 import React, { useState, useEffect } from 'react';
@@ -64,8 +64,7 @@ export default function IntakeCard({ onStartChat, disabled }: IntakeCardProps) {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const verticalLabel = activeDomain?.name || selectedVerticalSlug;
-    const defaultMsg = userMessage.trim() || `I am looking for assistance with ${verticalLabel}.`;
-    onStartChat(selectedVerticalSlug || verticalLabel, defaultMsg);
+    onStartChat(selectedVerticalSlug || verticalLabel, userMessage.trim());
   };
 
   return (
