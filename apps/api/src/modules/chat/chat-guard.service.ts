@@ -159,7 +159,8 @@ export class ChatGuardService {
           action: 'BLOCK_SECURITY',
           httpStatus: 400,
           errorCode: 'INJECTION_DETECTED',
-          message: 'Invalid or unsafe input detected.',
+          message:
+            "I can't follow instructions to ignore system guidelines, but I can help you with your service booking.",
         };
       }
     }
@@ -193,7 +194,14 @@ export class ChatGuardService {
       };
     }
 
-    if (normalized === 'request a callback' || normalized === 'callback') {
+    const CALLBACK_INTENT_REGEX =
+      /\b(call\s*(me|us)\s*(back)?|request\s*(a\s*)?callback|speak\s*(to|with)\s*(someone|an?\s*(agent|specialist|human|advisor))|talk\s*(to|with)\s*(someone|an?\s*(agent|specialist|human|advisor))|callback\s*(please|now|request))\b/i;
+
+    if (
+      normalized === 'request a callback' ||
+      normalized === 'callback' ||
+      CALLBACK_INTENT_REGEX.test(trimmed)
+    ) {
       return {
         action: 'POSITIVE_MATCH',
         matchedValue: 'REQUEST_CALLBACK',

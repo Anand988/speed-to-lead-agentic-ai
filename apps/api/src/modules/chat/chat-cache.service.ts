@@ -12,6 +12,33 @@ export class ChatCacheService implements OnModuleDestroy {
     this.client = this.createRedisClient();
   }
 
+  async setIfNotExists(key: string, value: string, ttlSeconds: number): Promise<boolean> {
+    if (!this.client || ttlSeconds <= 0) return true;
+    try {
+      const result = await this.client.set(key, value, 'EX', ttlSeconds, 'NX');
+      return result === 'OK';
+    } catch (error: any) {
+      this.logger.debug(`Redis SET NX failed for key="${key}" (fail-open): ${error?.message || error}`);
+      return true;
+    }
+  }
+
+  async releaseLock(key: string, expectedValue: string): Promise<void> {
+    if (!this.client || !expectedValue) return;
+    try {
+      const luaScript = `
+        if redis.call("get", KEYS[1]) == ARGV[1] then
+          return redis.call("del", KEYS[1])
+        else
+          return 0
+        end
+      `;
+      await this.client.eval(luaScript, 1, key, expectedValue);
+    } catch (error: any) {
+      this.logger.debug(`Redis lock release failed for key="${key}" (fail-open): ${error?.message || error}`);
+    }
+  }
+
   private createRedisClient(): Redis | null {
     try {
       const redisUrl = process.env.REDIS_URL;
