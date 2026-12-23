@@ -10,6 +10,10 @@ export interface LeadDispatchPayload {
   locality: string;
   verticalSlug: string;
   firstName?: string;
+  selectedService?: string;
+  selectedSlot?: string;
+  selectedVendorId?: string;
+  selectedVendorName?: string;
 }
 
 export interface MarketplaceMatchingPayload {
