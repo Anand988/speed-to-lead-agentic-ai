@@ -24,6 +24,7 @@ import { ChatStage1Service } from './chat-stage1.service.js';
 import { MoreThanOrEqual } from 'typeorm';
 import { Appointment } from '../appointments/appointment.entity.js';
 import { ChatStage2Service, Stage2SlotOption } from './chat-stage2.service.js';
+import { dedupeServices } from '../../common/utils/dedupe-services.utils.js';
 
 export interface CachedLocalityNode {
   name: string;
@@ -81,7 +82,7 @@ export class ChatService {
     private readonly serviceRepository: Repository<ServiceEntity>,
     @InjectRepository(LocalityEntity)
     private readonly localityRepository: Repository<LocalityEntity>,
-  ) {}
+  ) { }
 
   private normalizeLocalityKey(locality: string): string {
     return locality
@@ -305,6 +306,36 @@ export class ChatService {
     }
 
     const dbLocalityNodes = await this.getCachedLocalities();
+    const trimmedTarget = targetLocality.trim();
+    const isUnmappedPin =
+      /^\d{6}$/.test(trimmedTarget) &&
+      !dbLocalityNodes.some((node) =>
+        (node.postalCodes ?? []).some(
+          (code) => this.normalizeLocalityKey(code) === normalizedLocality,
+        ),
+      );
+
+    if (isUnmappedPin) {
+      const exactPinVendors = allBusinesses
+        .filter((b) => {
+          const areas = [b.locality, ...(b.serviceAreas || [])]
+            .map((a) => this.normalizeLocalityKey(a))
+            .filter(Boolean);
+          return areas.includes(normalizedLocality);
+        })
+        .map((b) => ({
+          id: b.id,
+          name: b.name,
+          rating: Number(b.rating) || 4.5,
+          locality: b.locality,
+          serviceAreas: b.serviceAreas || [],
+          matchType: 'direct' as const,
+        }));
+
+      await this.chatCacheService.setJson(cacheKey, exactPinVendors, VENDOR_CACHE_TTL_SECONDS);
+      return exactPinVendors;
+    }
+
     const scored: Array<{ vendor: CachedVendorSummary; rank: number }> = [];
 
     for (const b of allBusinesses) {
@@ -331,6 +362,23 @@ export class ChatService {
     return matching;
   }
 
+  private escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  private matchesAreaCandidate(area: string, candidate: string): boolean {
+    if (!area || !candidate) return false;
+    if (area === candidate) return true;
+
+    const isNumericPostal = /^\d{4,10}$/.test(candidate);
+    if (isNumericPostal) {
+      return false;
+    }
+
+    const boundaryPattern = new RegExp(`(^|[\\s,/-])${this.escapeRegex(candidate)}([\\s,/-]|$)`);
+    return boundaryPattern.test(area);
+  }
+
   private classifyLocalityMatch(
     business: CachedVendorSummary,
     targetLocality: string,
@@ -339,11 +387,28 @@ export class ChatService {
     const resolved = this.chatStage1Service.resolveLocality(targetLocality, dbLocalityNodes);
     if (!resolved.normalizedInput) return null;
 
-    const bizAreas = [business.locality, ...(business.serviceAreas || [])]
+    const bizAreas = [
+      business.locality,
+      (business as CachedVendorSummary & { city?: string; postalCode?: string }).city,
+      (business as CachedVendorSummary & { city?: string; postalCode?: string }).postalCode,
+      ...(business.serviceAreas || []),
+    ]
+      .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
       .map((a) => this.normalizeLocalityKey(a))
       .filter(Boolean);
 
     if (bizAreas.length === 0) return null;
+
+    // Gather postal codes linked to the matched sub-locality node as well
+    const matchedNode = dbLocalityNodes.find(
+      (node) =>
+        (resolved.subLocality &&
+          this.normalizeLocalityKey(node.name) === this.normalizeLocalityKey(resolved.subLocality)) ||
+        (resolved.postalCode &&
+          (node.postalCodes ?? []).some(
+            (code) => this.normalizeLocalityKey(code) === this.normalizeLocalityKey(resolved.postalCode!),
+          )),
+    );
 
     const directCandidates = Array.from(
       new Set(
@@ -351,22 +416,25 @@ export class ChatService {
           resolved.normalizedInput,
           resolved.subLocality ? this.normalizeLocalityKey(resolved.subLocality) : null,
           resolved.postalCode ? this.normalizeLocalityKey(resolved.postalCode) : null,
+          ...(matchedNode?.postalCodes ?? []).map((code) => this.normalizeLocalityKey(code)),
         ].filter((v): v is string => Boolean(v)),
       ),
     );
 
+    // 1. Direct match on PIN, sub-locality, or service area
     const isDirectMatch = bizAreas.some((area) =>
-      directCandidates.some(
-        (cand) => area === cand || area.includes(cand) || cand.includes(area),
-      ),
+      directCandidates.some((cand) => this.matchesAreaCandidate(area, cand)),
     );
     if (isDirectMatch) {
       return 'direct';
     }
 
+    // 2. City-level fallback (runs even when a sub-locality or PIN was resolved)
     if (resolved.resolvedCity) {
       const normCity = this.normalizeLocalityKey(resolved.resolvedCity);
-      const isCityFallback = bizAreas.some((area) => area === normCity);
+      const isCityFallback = bizAreas.some(
+        (area) => area === normCity || this.matchesAreaCandidate(area, normCity),
+      );
       if (isCityFallback) {
         return 'city_fallback';
       }
@@ -505,8 +573,12 @@ export class ChatService {
   private getIstTimestampString(): string {
     return new Date().toLocaleString('en-IN', {
       timeZone: 'Asia/Kolkata',
-      dateStyle: 'medium',
-      timeStyle: 'short',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
     });
   }
 
@@ -652,16 +724,49 @@ export class ChatService {
     return `Our network is expanding into **${locality}**. Please share your full name and 10-digit mobile phone number so our regional team can coordinate:\n\n*(IST: ${istTimeStr})*`;
   }
 
+  private sanitizeForFallback(input: string, maxLen = 80): string {
+    const cleaned = input.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleaned) {
+      return 'your message';
+    }
+    if (cleaned.length <= maxLen) {
+      return cleaned;
+    }
+    return `${cleaned.slice(0, maxLen).trimEnd()}...`;
+  }
+
   private buildOutOfVerticalReply(
     userInput: string,
     verticalName: string,
     suggestedVerticalName: string | null | undefined,
     istTimeStr: string,
   ): string {
+    const safeInput = this.sanitizeForFallback(userInput);
+
     if (suggestedVerticalName) {
-      return `It looks like **"${userInput}"** falls outside **${verticalName}**. Please close this session and select **${suggestedVerticalName}** from the service dropdown, or choose one of the **${verticalName}** options below:\n\n*(IST: ${istTimeStr})*`;
+      return `It looks like **"${safeInput}"** falls outside **${verticalName}**. Please close this session and select **${suggestedVerticalName}** from the service dropdown, or choose one of the **${verticalName}** options below:\n\n*(IST: ${istTimeStr})*`;
     }
-    return `It looks like **"${userInput}"** isn't a service covered under **${verticalName}** (or our home/commercial service categories). Please pick one of the **${verticalName}** options below if you need assistance here:\n\n*(IST: ${istTimeStr})*`;
+    return `It looks like **"${safeInput}"** isn't a service covered under **${verticalName}** (or our home/commercial service categories). Please pick one of the **${verticalName}** options below if you need assistance here:\n\n*(IST: ${istTimeStr})*`;
+  }
+
+  private async acquireSessionLock(sessionId: string, ttlSeconds = 15): Promise<string | null> {
+    const lockKey = `lock:chat:session:${sessionId}`;
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const maxWaitMs = 4000;
+    const start = Date.now();
+
+    while (Date.now() - start < maxWaitMs) {
+      const acquired = await this.chatCacheService.setIfNotExists(lockKey, token, ttlSeconds);
+      if (acquired) return token;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    return null;
+  }
+
+  private async releaseSessionLock(sessionId: string, token: string | null): Promise<void> {
+    if (!token) return;
+    const lockKey = `lock:chat:session:${sessionId}`;
+    await this.chatCacheService.releaseLock(lockKey, token);
   }
 
   async createSession(userId: string, rawVerticalSlug: string, tenantId?: string, initialMessage?: string) {
@@ -695,7 +800,32 @@ export class ChatService {
     if (cleanedInitialMsg) {
       await this.messageRepository.save({ sessionId, sender: 'visitor', content: cleanedInitialMsg });
 
-      if (this.isInappropriateMessage(cleanedInitialMsg)) {
+      const initialGuard = this.chatGuardService.evaluateTurn({
+        rawMessage: cleanedInitialMsg,
+        state: 'GREETING',
+        collectedData: extractedData,
+        invalidAttempts: 0,
+        lastPromptMeta: this.buildLastPromptMeta('GREETING', quickReplies),
+        verticalSlug,
+        verticalName,
+        verticalDeterministicTerms: this.getVerticalDeterministicTerms(verticalMeta),
+      });
+
+      if (initialGuard.action === 'BLOCK_SECURITY') {
+        initialState = 'GREETING';
+        initialGreeting = `${initialGuard.message}\n\n*(IST: ${istTimeStr})*`;
+      } else if (initialGuard.action === 'BLOCK_NSFW') {
+        initialState = 'GREETING';
+        quickReplies = initialGuard.reply.quickReplies ?? quickReplies;
+        initialGreeting = `${initialGuard.reply.message}\n\n*(IST: ${istTimeStr})*`;
+      } else if (
+        initialGuard.action === 'POSITIVE_MATCH' &&
+        initialGuard.matchedValue === 'REQUEST_CALLBACK'
+      ) {
+        initialState = 'CALLBACK_CAPTURE';
+        quickReplies = [];
+        initialGreeting = `Sure! Please share your 10-digit mobile number and our team will call you back shortly:\n\n*(IST: ${istTimeStr})*`;
+      } else if (this.isInappropriateMessage(cleanedInitialMsg)) {
         extractedData.outOfVertical = true;
         extractedData.suggestedVerticalName = null;
       } else {
@@ -706,6 +836,7 @@ export class ChatService {
           extractedData,
           verticalMeta,
         );
+        // ... keep existing deterministic + deepSeekExtractorService logic ...
 
         if (deterministic.handled) {
           this.logger.debug(`[LLM Skipped] Deterministic initial message: "${cleanedInitialMsg}"`);
@@ -830,467 +961,345 @@ export class ChatService {
   }
 
   async processMessage(sessionId: string, userMessage: string) {
-    const lead = await this.leadRepository.findOne({ where: { sessionId } });
-    if (!lead) throw new Error(`Session ${sessionId} not found`);
-
-    const metadata = lead.metadata || {};
-    let extractedData = metadata.extractedData || {};
-    let currentState: string = metadata.state || 'DISCOVERY';
-    let invalidAttempts: number = Number(metadata.invalidAttempts || 0);
     const istTimeStr = this.getIstTimestampString();
-
-    const [{ businesses, localities: dbLocalities }, vertical] = await Promise.all([
-      this.getVerticalVendorsCached(lead.verticalSlug),
-      this.getVerticalCached(lead.verticalSlug),
-    ]);
-    const verticalMeta = vertical?.metadata ?? null;
-    const verticalName = vertical?.name || lead.verticalSlug.replace(/-/g, ' ');
-
-    const effectiveGuardState: ChatState =
-      lead.status === LeadStatus.QUALIFIED
-        ? 'COMPLETED'
-        : this.toGuardState(currentState);
-
-    const lastPromptMeta: LastPromptMeta =
-      metadata.lastPromptMeta ||
-      this.buildLastPromptMeta(currentState, metadata.quickReplies, metadata.uiPayload);
-
-    // ------------------------------------------------------------------
-    // TOPIC 1: 4-Layer Per-Turn Guardrails (Layers 1–3 at 0 LLM tokens)
-    // ------------------------------------------------------------------
-    const guardDecision = this.chatGuardService.evaluateTurn({
-      rawMessage: userMessage,
-      state: effectiveGuardState,
-      collectedData: extractedData as CollectedData,
-      invalidAttempts,
-      lastPromptMeta,
-      verticalSlug: lead.verticalSlug,
-      verticalName,
-      verticalDeterministicTerms: this.getVerticalDeterministicTerms(verticalMeta),
-    });
-
-    if (guardDecision.action === 'BLOCK_SECURITY') {
-      throw new BadRequestException(guardDecision.message);
-    }
-
-    await this.messageRepository.save({ sessionId, sender: 'visitor', content: userMessage });
-
-    if (guardDecision.action === 'BLOCK_TERMINAL') {
-      const reply = `${guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+    const lockToken = await this.acquireSessionLock(sessionId);
+    if (!lockToken) {
       return {
         sessionId,
-        reply,
-        metadata: {
-          state: currentState,
-          extractedData,
-          quickReplies: guardDecision.reply.quickReplies ?? ['Start New Booking'],
-        },
+        reply: `We are still processing your previous message. Please wait a moment and try again.\n\n*(IST: ${istTimeStr})*`,
+        metadata: { state: 'BUSY', extractedData: {} },
       };
     }
 
-    if (guardDecision.action === 'BLOCK_NSFW') {
-      const quickReplies = guardDecision.reply.quickReplies ?? metadata.quickReplies ?? [];
-      const reply = `${guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
-      return {
-        sessionId,
-        reply,
-        metadata: { ...metadata, state: currentState, extractedData, quickReplies },
-      };
-    }
+    try {
+      const lead = await this.leadRepository.findOne({ where: { sessionId } });
+      if (!lead) throw new Error(`Session ${sessionId} not found`);
 
-    if (guardDecision.action === 'NAV_RESET') {
-      const rootQuickReplies =
-        await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
-      currentState = 'GREETING';
-      extractedData = { tenantId: extractedData.tenantId };
-      invalidAttempts = 0;
-      const reply = `No problem—let's start fresh for **${verticalName}**. How can we assist you today?\n\n*(IST: ${istTimeStr})*`;
-      lead.metadata = {
-        state: currentState,
-        extractedData,
-        quickReplies: rootQuickReplies,
-        invalidAttempts,
-        lastPromptMeta: this.buildLastPromptMeta(currentState, rootQuickReplies),
-      };
-      await this.leadRepository.save(lead);
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
-      return {
-        sessionId,
-        reply,
-        metadata: { state: currentState, extractedData, quickReplies: rootQuickReplies },
-      };
-    }
+      const metadata = lead.metadata || {};
+      let extractedData = metadata.extractedData || {};
+      let currentState: string = metadata.state || 'DISCOVERY';
+      let invalidAttempts: number = Number(metadata.invalidAttempts || 0);
 
-    if (guardDecision.action === 'NAV_BACKTRACK') {
-      currentState = this.fromBacktrackTarget(guardDecision.targetState);
-      extractedData = { ...(guardDecision.reply.updatedCollectedData || {}) };
+      const [{ businesses, localities: dbLocalities }, vertical] = await Promise.all([
+        this.getVerticalVendorsCached(lead.verticalSlug),
+        this.getVerticalCached(lead.verticalSlug),
+      ]);
+      const verticalMeta = vertical?.metadata ?? null;
+      const verticalName = vertical?.name || lead.verticalSlug.replace(/-/g, ' ');
 
-      if (guardDecision.targetState === 'LOCALITY_PENDING') {
-        delete extractedData.locality;
-        delete extractedData.selectedVendorId;
-        delete extractedData.selectedVendorName;
-        delete extractedData.selectedService;
-      } else if (guardDecision.targetState === 'VENDOR_SELECTION') {
-        delete extractedData.selectedVendorId;
-        delete extractedData.selectedVendorName;
-        delete extractedData.selectedService;
-      } else if (guardDecision.targetState === 'BUSINESS_SERVICE_SELECTION') {
-        delete extractedData.selectedService;
-      }
+      const effectiveGuardState: ChatState =
+        lead.status === LeadStatus.QUALIFIED
+          ? 'COMPLETED'
+          : this.toGuardState(currentState);
 
-      invalidAttempts = 0;
-      const promptMap: Record<string, string> = {
-        LOCALITY_PENDING: 'Sure—please enter your updated city, area, or PIN code:',
-        VENDOR_SELECTION: 'Sure—please select another provider from the list:',
-        SERVICE_SELECTION: 'Sure—please choose your preferred service package:',
-        SLOT_SELECTION: 'Sure—please select a new time slot:',
-        CONTACT_PENDING: 'Sure—please share your updated name and 10-digit mobile number:',
-      };
-      const reply = `${promptMap[currentState] ?? guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
-      const nextQuickReplies: string[] = [];
-      lead.metadata = {
-        state: currentState,
-        extractedData,
-        quickReplies: nextQuickReplies,
-        invalidAttempts,
-        lastPromptMeta: this.buildLastPromptMeta(currentState, nextQuickReplies),
-      };
-      await this.leadRepository.save(lead);
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
-      return {
-        sessionId,
-        reply,
-        metadata: { state: currentState, extractedData, quickReplies: nextQuickReplies },
-      };
-    }
+      const lastPromptMeta: LastPromptMeta =
+        metadata.lastPromptMeta ||
+        this.buildLastPromptMeta(currentState, metadata.quickReplies, metadata.uiPayload);
 
-    if (
-      guardDecision.action === 'POSITIVE_MATCH' &&
-      guardDecision.matchedValue === 'REQUEST_CALLBACK'
-    ) {
-      currentState = 'CALLBACK_CAPTURE';
-      invalidAttempts = 0;
-      const reply = `Sure! Please share your 10-digit mobile number and our team will call you back shortly:\n\n*(IST: ${istTimeStr})*`;
-      lead.metadata = {
-        state: currentState,
-        extractedData,
-        quickReplies: [],
-        invalidAttempts,
-        lastPromptMeta: this.buildLastPromptMeta(currentState, []),
-      };
-      await this.leadRepository.save(lead);
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
-      return {
-        sessionId,
-        reply,
-        metadata: { state: currentState, extractedData, quickReplies: [] },
-      };
-    }
-
-    if (guardDecision.action === 'REJECT_GIBBERISH') {
-      invalidAttempts += 1;
-      const quickReplies = guardDecision.reply.quickReplies ?? metadata.quickReplies ?? [];
-      const reply = `${guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
-      lead.metadata = {
-        ...metadata,
-        state: currentState,
-        extractedData,
-        quickReplies,
+      // ------------------------------------------------------------------
+      // TOPIC 1: 4-Layer Per-Turn Guardrails (Layers 1–3 at 0 LLM tokens)
+      // ------------------------------------------------------------------
+      const guardDecision = this.chatGuardService.evaluateTurn({
+        rawMessage: userMessage,
+        state: effectiveGuardState,
+        collectedData: extractedData as CollectedData,
         invalidAttempts,
         lastPromptMeta,
-      };
-      await this.leadRepository.save(lead);
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
-      return {
-        sessionId,
-        reply,
-        metadata: {
+        verticalSlug: lead.verticalSlug,
+        verticalName,
+        verticalDeterministicTerms: this.getVerticalDeterministicTerms(verticalMeta),
+      });
+
+      if (guardDecision.action === 'BLOCK_SECURITY') {
+        const quickReplies = metadata.quickReplies ?? [];
+        const reply = `${guardDecision.message}\n\n*(IST: ${istTimeStr})*`;
+        await this.messageRepository.save({ sessionId, sender: 'visitor', content: userMessage });
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
+          sessionId,
+          reply,
+          metadata: {
+            ...metadata,
+            state: currentState,
+            extractedData,
+            quickReplies,
+          },
+        };
+      }
+
+      await this.messageRepository.save({ sessionId, sender: 'visitor', content: userMessage });
+
+      if (guardDecision.action === 'BLOCK_TERMINAL') {
+        const reply = `${guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
+          sessionId,
+          reply,
+          metadata: {
+            state: currentState,
+            extractedData,
+            quickReplies: guardDecision.reply.quickReplies ?? ['Start New Booking'],
+          },
+        };
+      }
+
+      if (guardDecision.action === 'BLOCK_NSFW') {
+        const quickReplies = guardDecision.reply.quickReplies ?? metadata.quickReplies ?? [];
+        const reply = `${guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
+          sessionId,
+          reply,
+          metadata: { ...metadata, state: currentState, extractedData, quickReplies },
+        };
+      }
+
+      if (guardDecision.action === 'NAV_RESET') {
+        const rootQuickReplies =
+          await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
+        currentState = 'GREETING';
+        extractedData = { tenantId: extractedData.tenantId };
+        invalidAttempts = 0;
+        const reply = `No problem—let's start fresh for **${verticalName}**. How can we assist you today?\n\n*(IST: ${istTimeStr})*`;
+        lead.metadata = {
+          state: currentState,
+          extractedData,
+          quickReplies: rootQuickReplies,
+          invalidAttempts,
+          lastPromptMeta: this.buildLastPromptMeta(currentState, rootQuickReplies),
+        };
+        await this.leadRepository.save(lead);
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
+          sessionId,
+          reply,
+          metadata: { state: currentState, extractedData, quickReplies: rootQuickReplies },
+        };
+      }
+
+      if (guardDecision.action === 'NAV_BACKTRACK') {
+        currentState = this.fromBacktrackTarget(guardDecision.targetState);
+        extractedData = { ...(guardDecision.reply.updatedCollectedData || {}) };
+
+        if (guardDecision.targetState === 'LOCALITY_PENDING') {
+          delete extractedData.locality;
+          delete extractedData.selectedVendorId;
+          delete extractedData.selectedVendorName;
+          delete extractedData.selectedService;
+        } else if (guardDecision.targetState === 'VENDOR_SELECTION') {
+          delete extractedData.selectedVendorId;
+          delete extractedData.selectedVendorName;
+          delete extractedData.selectedService;
+        } else if (guardDecision.targetState === 'BUSINESS_SERVICE_SELECTION') {
+          delete extractedData.selectedService;
+        }
+
+        invalidAttempts = 0;
+        const promptMap: Record<string, string> = {
+          LOCALITY_PENDING: 'Sure—please enter your updated city, area, or PIN code:',
+          VENDOR_SELECTION: 'Sure—please select another provider from the list:',
+          SERVICE_SELECTION: 'Sure—please choose your preferred service package:',
+          SLOT_SELECTION: 'Sure—please select a new time slot:',
+          CONTACT_PENDING: 'Sure—please share your updated name and 10-digit mobile number:',
+        };
+        const reply = `${promptMap[currentState] ?? guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
+        const nextQuickReplies: string[] = [];
+        lead.metadata = {
+          state: currentState,
+          extractedData,
+          quickReplies: nextQuickReplies,
+          invalidAttempts,
+          lastPromptMeta: this.buildLastPromptMeta(currentState, nextQuickReplies),
+        };
+        await this.leadRepository.save(lead);
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
+          sessionId,
+          reply,
+          metadata: { state: currentState, extractedData, quickReplies: nextQuickReplies },
+        };
+      }
+
+      if (
+        guardDecision.action === 'POSITIVE_MATCH' &&
+        guardDecision.matchedValue === 'REQUEST_CALLBACK'
+      ) {
+        currentState = 'CALLBACK_CAPTURE';
+        invalidAttempts = 0;
+        const reply = `Sure! Please share your 10-digit mobile number and our team will call you back shortly:\n\n*(IST: ${istTimeStr})*`;
+        lead.metadata = {
+          state: currentState,
+          extractedData,
+          quickReplies: [],
+          invalidAttempts,
+          lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+        };
+        await this.leadRepository.save(lead);
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
+          sessionId,
+          reply,
+          metadata: { state: currentState, extractedData, quickReplies: [] },
+        };
+      }
+
+      if (guardDecision.action === 'REJECT_GIBBERISH') {
+        invalidAttempts += 1;
+        const quickReplies = guardDecision.reply.quickReplies ?? metadata.quickReplies ?? [];
+        const reply = `${guardDecision.reply.message}\n\n*(IST: ${istTimeStr})*`;
+        lead.metadata = {
+          ...metadata,
           state: currentState,
           extractedData,
           quickReplies,
           invalidAttempts,
-        },
-      };
-    }
-
-    // Valid turn proceeding into funnel -> reset invalidAttempts
-    invalidAttempts = 0;
-
-    let assistantReply = '';
-
-    const phoneRegex = /\d{10}/;
-    const phoneMatch = userMessage.match(phoneRegex);
-
-    if (phoneMatch) {
-      lead.phone = phoneMatch[0];
-      const namePart = userMessage.replace(phoneMatch[0], '').replace(/[,]/g, '').trim();
-      if (namePart) lead.firstName = namePart;
-
-      lead.status = LeadStatus.QUALIFIED;
-      currentState = 'COMPLETED';
-
-      assistantReply = `Thank you, **${lead.firstName || 'Customer'}**! Your inquiry regarding *${extractedData.intent || 'Service Request'}* in **${extractedData.locality || 'your area'}** has been successfully registered. Our regional specialist will call you at ${lead.phone} shortly.\n\n*(IST: ${istTimeStr})*`;
-
-      lead.metadata = {
-        state: currentState,
-        extractedData,
-        quickReplies: [],
-        invalidAttempts: 0,
-        lastPromptMeta: this.buildLastPromptMeta(currentState, []),
-      };
-      await this.leadRepository.save(lead);
-
-      try {
-        await this.queueService.dispatchQualifiedLead(lead.id, {
-          leadId: lead.id,
-          phone: lead.phone,
-          intent: extractedData.intent || 'General Service',
-          locality: extractedData.locality || 'Not specified',
-          verticalSlug: lead.verticalSlug,
-          firstName: lead.firstName,
-        });
-      } catch (queueError) {
-        this.logger.error(`Failed to enqueue lead dispatch job for Lead ID: ${lead.id}`, queueError);
-      }
-
-      await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
-      return { sessionId, reply: assistantReply, metadata: { state: currentState, extractedData, quickReplies: [] } };
-    }
-
-    const previousSubject = extractedData.subject;
-
-    if (this.isInappropriateMessage(userMessage)) {
-      extractedData = {
-        ...extractedData,
-        outOfVertical: true,
-        suggestedVerticalName: null,
-        extractionFailed: false,
-      };
-    } else {
-      const deterministic = this.matchDeterministicInput(
-        userMessage,
-        currentState,
-        dbLocalities,
-        extractedData,
-        verticalMeta,
-      );
-
-      if (deterministic.handled) {
-        this.logger.debug(`[LLM Skipped] Deterministic turn in state=${currentState} for "${userMessage.trim()}"`);
-        extractedData = deterministic.data;
-      } else {
-        extractedData = await this.deepSeekExtractorService.extractEntities(
-          lead.verticalSlug,
-          userMessage,
-          dbLocalities,
-          currentState,
-          extractedData,
+          lastPromptMeta,
+        };
+        await this.leadRepository.save(lead);
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+        return {
           sessionId,
-        );
-        if (!extractedData.subject && previousSubject && !extractedData.outOfVertical) {
-          extractedData.subject = previousSubject;
-        }
+          reply,
+          metadata: {
+            state: currentState,
+            extractedData,
+            quickReplies,
+            invalidAttempts,
+          },
+        };
       }
-    }
 
-    let activeQuickReplies: string[] = [];
+      // Valid turn proceeding into funnel -> reset invalidAttempts
+      invalidAttempts = 0;
 
-    switch (currentState) {
-      case 'DISCOVERY':
-      case 'GREETING': {
-        if (extractedData.extractionFailed) {
-          currentState = 'GREETING';
-          activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
-          assistantReply = `I'm experiencing a brief connection hiccup while processing **"${userMessage.trim()}"**. Please pick one of the **${verticalName}** options below or try again in a moment:\n\n*(IST: ${istTimeStr})*`;
-          break;
+      let assistantReply = '';
+
+      const phoneRegex = /\d{10}/;
+      const phoneMatch = userMessage.match(phoneRegex);
+
+      if (phoneMatch) {
+        lead.phone = phoneMatch[0];
+        const namePart = userMessage.replace(phoneMatch[0], '').replace(/[,]/g, '').trim();
+        if (namePart) lead.firstName = namePart;
+
+        lead.status = LeadStatus.QUALIFIED;
+        currentState = 'COMPLETED';
+
+        const displayName =
+          lead.firstName && lead.firstName.trim().toLowerCase() !== 'pending'
+            ? lead.firstName.trim()
+            : 'Customer';
+
+        const rawPrice = extractedData.selectedServicePrice;
+        const priceSuffix = rawPrice != null ? ` (₹${rawPrice})` : '';
+        const serviceText = extractedData.selectedService
+          ? ` — **${extractedData.selectedService}${priceSuffix}**`
+          : '';
+        const providerText = extractedData.selectedVendorName
+          ? ` with **${extractedData.selectedVendorName}**`
+          : '';
+
+        const rawSlot = extractedData.selectedSlot;
+        const slotLabel =
+          typeof rawSlot === 'string'
+            ? rawSlot
+            : rawSlot && typeof rawSlot === 'object'
+              ? rawSlot.label || rawSlot.slot || rawSlot.time || rawSlot.startTime || ''
+              : '';
+        const slotText = slotLabel ? ` for **${slotLabel}**` : '';
+
+        assistantReply = `Thank you, **${displayName}**! Your inquiry regarding *${extractedData.intent || 'Service Request'}*${serviceText}${providerText}${slotText} in **${extractedData.locality || 'your area'}** has been successfully registered. Our regional specialist will call you at ${lead.phone} shortly.\n\n*(IST: ${istTimeStr})*`;
+
+        lead.metadata = {
+          state: currentState,
+          extractedData,
+          quickReplies: [],
+          invalidAttempts: 0,
+          lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+        };
+        await this.leadRepository.save(lead);
+
+        try {
+          await this.queueService.dispatchQualifiedLead(lead.id, {
+            leadId: lead.id,
+            phone: lead.phone,
+            intent: extractedData.intent || 'General Service',
+            locality: extractedData.locality || 'Not specified',
+            verticalSlug: lead.verticalSlug,
+            firstName: lead.firstName,
+            selectedService: extractedData.selectedService,
+            selectedSlot: slotLabel || undefined,
+            selectedVendorId: extractedData.selectedVendorId,
+            selectedVendorName: extractedData.selectedVendorName,
+          });
+        } catch (queueError) {
+          this.logger.error(`Failed to enqueue lead dispatch job for Lead ID: ${lead.id}`, queueError);
         }
 
-        if (
-          extractedData.outOfVertical ||
-          (!extractedData.intent &&
-            !extractedData.clarificationNeeded &&
-            !this.isSimpleGreeting(userMessage) &&
-            this.getUnrealisticPropertySizeValue(userMessage, verticalMeta) === null)
-        ) {
-          currentState = 'GREETING';
-          activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
-          assistantReply = this.buildOutOfVerticalReply(
-            userMessage.trim(),
-            verticalName,
-            extractedData.suggestedVerticalName,
-            istTimeStr,
-          );
-          break;
-        }
+        await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
+        return { sessionId, reply: assistantReply, metadata: { state: currentState, extractedData, quickReplies: [] } };
+      }
 
-        const clarificationSubject =
-          extractedData.subject || (extractedData.clarificationNeeded ? userMessage.trim() : null);
-        const unrealisticBhk = this.getUnrealisticPropertySizeValue(
-          clarificationSubject || userMessage,
+      const previousSubject = extractedData.subject;
+
+      if (this.isInappropriateMessage(userMessage)) {
+        extractedData = {
+          ...extractedData,
+          outOfVertical: true,
+          suggestedVerticalName: null,
+          extractionFailed: false,
+        };
+      } else {
+        const deterministic = this.matchDeterministicInput(
+          userMessage,
+          currentState,
+          dbLocalities,
+          extractedData,
           verticalMeta,
         );
 
-        if (extractedData.intent && extractedData.locality) {
-          const matchingBusinesses = await this.getMatchingVendorsForLocality(
+        if (deterministic.handled) {
+          this.logger.debug(`[LLM Skipped] Deterministic turn in state=${currentState} for "${userMessage.trim()}"`);
+          extractedData = deterministic.data;
+        } else {
+          extractedData = await this.deepSeekExtractorService.extractEntities(
             lead.verticalSlug,
-            extractedData.locality as string,
-            businesses,
+            userMessage,
+            dbLocalities,
+            currentState,
+            extractedData,
+            sessionId,
           );
-
-          if (matchingBusinesses.length > 0) {
-            const uiPayload = matchingBusinesses;
-
-            currentState = 'VENDOR_SELECTION';
-            assistantReply = `I found verified providers for **${extractedData.intent}** in **${extractedData.locality}**. Select a provider below or share your contact details:\n\n*(IST: ${istTimeStr})*`;
-
-            lead.metadata = {
-              state: currentState,
-              extractedData,
-              uiComponentType: 'VENDOR_CARDS',
-              uiPayload,
-              quickReplies: [],
-              invalidAttempts: 0,
-              lastPromptMeta: this.buildLastPromptMeta(currentState, [], uiPayload),
-            };
-            await this.leadRepository.save(lead);
-            await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-
-            return {
-              sessionId,
-              reply: assistantReply,
-              metadata: { state: currentState, extractedData, uiComponentType: 'VENDOR_CARDS', uiPayload, quickReplies: [] },
-            };
+          if (!extractedData.subject && previousSubject && !extractedData.outOfVertical) {
+            extractedData.subject = previousSubject;
           }
         }
-
-        if (extractedData.intent) {
-          currentState = 'LOCALITY_PENDING';
-          activeQuickReplies = [];
-          assistantReply = `Understood (**${extractedData.intent}**). Please enter your city or ZIP code where service is required:\n\n*(IST: ${istTimeStr})*`;
-          break;
-        }
-
-        if (unrealisticBhk !== null) {
-          extractedData.subject = null;
-          extractedData.clarificationNeeded = true;
-          currentState = 'INTENT_CLARIFICATION';
-          activeQuickReplies = this.getPropertySizeOptions(verticalMeta);
-          assistantReply = `**${unrealisticBhk}BHK** doesn't look like a standard residential layout—did you mean a standard home size like **1BHK–4BHK**, or are you looking for commercial / large-property service?\n\n*(IST: ${istTimeStr})*`;
-          break;
-        }
-
-        if (extractedData.clarificationNeeded && clarificationSubject) {
-          extractedData.subject = clarificationSubject;
-          currentState = 'INTENT_CLARIFICATION';
-          activeQuickReplies = this.buildClarificationActions(
-            clarificationSubject,
-            verticalMeta,
-            extractedData.suggestedActions,
-          );
-          assistantReply = `Got it—you mentioned **${clarificationSubject}**. What would you like me to help you with regarding **${clarificationSubject}**—are you looking to purchase/install it, get repair/servicing help, or request a quote?\n\n*(IST: ${istTimeStr})*`;
-          break;
-        }
-
-        currentState = 'GREETING';
-        activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
-        assistantReply = `Could you share a bit more detail on what service you need today?\n\n*(IST: ${istTimeStr})*`;
-        break;
       }
 
-      case 'INTENT_CLARIFICATION': {
-        if (extractedData.extractionFailed) {
-          currentState = 'GREETING';
-          activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
-          assistantReply = `I'm experiencing a brief connection hiccup while processing **"${userMessage.trim()}"**. Please pick one of the **${verticalName}** options below or try again in a moment:\n\n*(IST: ${istTimeStr})*`;
-          break;
-        }
+      let activeQuickReplies: string[] = [];
 
-        if (extractedData.outOfVertical) {
-          currentState = 'GREETING';
-          activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
-          assistantReply = this.buildOutOfVerticalReply(
-            userMessage.trim(),
-            verticalName,
-            extractedData.suggestedVerticalName,
-            istTimeStr,
-          );
-          break;
-        }
+      const trimmedMessage = userMessage.trim();
+      const isSixDigitPin = /^\d{6}$/.test(trimmedMessage);
+      const currentLocationValue = String(
+        extractedData.locality || extractedData.postalCode || '',
+      ).trim();
 
-        const unrealisticBhk = this.getUnrealisticPropertySizeValue(userMessage, verticalMeta);
-        if (unrealisticBhk !== null) {
-          extractedData.subject = null;
-          currentState = 'INTENT_CLARIFICATION';
-          activeQuickReplies = this.getPropertySizeOptions(verticalMeta);
-          assistantReply = `**${unrealisticBhk}BHK** doesn't look like a standard residential layout—please pick **1BHK–4BHK** or **Commercial / Large Property**:\n\n*(IST: ${istTimeStr})*`;
-          break;
-        }
-
-        if (!extractedData.intent) {
-          const updatedSubject = extractedData.subject || userMessage.trim();
-          extractedData.subject = updatedSubject;
-          extractedData.clarificationNeeded = true;
-          currentState = 'INTENT_CLARIFICATION';
-          activeQuickReplies = this.buildClarificationActions(
-            updatedSubject,
-            verticalMeta,
-            extractedData.suggestedActions,
-          );
-          assistantReply = `Got it—**${updatedSubject}**. What service do you need for **${updatedSubject}**?\n\n*(IST: ${istTimeStr})*`;
-          break;
-        }
-
-        const subject = extractedData.subject || previousSubject || '';
-        const actionChoice = extractedData.intent;
-        const combinedIntent =
-          subject && !actionChoice.toLowerCase().includes(subject.toLowerCase())
-            ? `${subject} - ${actionChoice}`
-            : actionChoice;
-
-        extractedData.intent = combinedIntent;
-        extractedData.clarificationNeeded = false;
-
-        if (extractedData.locality) {
-          const matchingBusinesses = await this.getMatchingVendorsForLocality(
-            lead.verticalSlug,
-            extractedData.locality as string,
-            businesses,
-          );
-          if (matchingBusinesses.length > 0) {
-            const uiPayload = matchingBusinesses;
-            currentState = 'VENDOR_SELECTION';
-            assistantReply = `Got it (**${combinedIntent}**). I found verified providers in **${extractedData.locality}**. Select a provider below:\n\n*(IST: ${istTimeStr})*`;
-            lead.metadata = {
-              state: currentState,
-              extractedData,
-              uiComponentType: 'VENDOR_CARDS',
-              uiPayload,
-              quickReplies: [],
-              invalidAttempts: 0,
-              lastPromptMeta: this.buildLastPromptMeta(currentState, [], uiPayload),
-            };
-            await this.leadRepository.save(lead);
-            await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-            return {
-              sessionId,
-              reply: assistantReply,
-              metadata: { state: currentState, extractedData, uiComponentType: 'VENDOR_CARDS', uiPayload, quickReplies: [] },
-            };
-          }
-        }
-
-        currentState = 'LOCALITY_PENDING';
-        activeQuickReplies = [];
-        assistantReply = `Got it (**${combinedIntent}**). Please enter your city or ZIP code where service is required:\n\n*(IST: ${istTimeStr})*`;
-        break;
-      }
-
-      case 'LOCALITY_PENDING': {
-        if (!extractedData.locality) {
-          extractedData.locality = userMessage.trim();
-        }
+      if (
+        currentState !== 'LOCALITY_PENDING' &&
+        isSixDigitPin &&
+        trimmedMessage !== currentLocationValue
+      ) {
+        delete extractedData.subLocality;
+        delete extractedData.resolvedCity;
+        delete extractedData.postalCode;
+        delete extractedData.selectedVendorId;
+        delete extractedData.selectedVendorName;
+        delete extractedData.availableServices;
+        delete extractedData.selectedServiceId;
+        delete extractedData.selectedServiceName;
+        delete extractedData.availableSlots;
+        delete extractedData.selectedSlot;
+        extractedData.locality = trimmedMessage;
 
         const transition = await this.resolveStage1Transition({
           verticalSlug: lead.verticalSlug,
@@ -1302,22 +1311,22 @@ export class ChatService {
 
         currentState = transition.state;
         assistantReply = transition.reply;
-        activeQuickReplies = transition.quickReplies;
+        activeQuickReplies = transition.quickReplies ?? [];
 
         lead.metadata = {
           state: currentState,
           extractedData,
-          uiComponentType: transition.uiComponentType,
-          uiPayload: transition.uiPayload,
+          uiComponentType: transition.uiComponentType ?? undefined,
+          uiPayload: transition.uiPayload ?? undefined,
           quickReplies: activeQuickReplies,
           invalidAttempts: 0,
           lastPromptMeta: this.buildLastPromptMeta(
             currentState,
             activeQuickReplies,
             transition.uiPayload,
-            transition.activeQualifierKey,
           ),
         };
+
         await this.leadRepository.save(lead);
         await this.messageRepository.save({
           sessionId,
@@ -1332,313 +1341,424 @@ export class ChatService {
           metadata: {
             state: currentState,
             extractedData,
-            uiComponentType: transition.uiComponentType,
-            uiPayload: transition.uiPayload,
+            uiComponentType: transition.uiComponentType ?? undefined,
+            uiPayload: transition.uiPayload ?? undefined,
             quickReplies: activeQuickReplies,
           },
         };
       }
-      
 
-      case 'VENDOR_SELECTION': {
-        const candidateVendors =
-          Array.isArray(metadata.uiPayload) && metadata.uiPayload.length > 0
-            ? metadata.uiPayload
-            : Array.isArray(metadata.quickReplies) && metadata.quickReplies.length > 0
-              ? metadata.quickReplies
-                  .map((name: string) =>
-                    businesses.find((b) => b.name.toLowerCase() === name.toLowerCase()),
-                  )
-                  .filter(Boolean)
-              : businesses;
+      switch (currentState) {
+        case 'DISCOVERY':
+        case 'GREETING': {
+          if (extractedData.extractionFailed) {
+            currentState = 'GREETING';
+            activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
+            assistantReply = `I'm experiencing a brief connection hiccup while processing **"${userMessage.trim()}"**. Please pick one of the **${verticalName}** options below or try again in a moment:\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
 
-        const matchedVendor = this.chatStage2Service.matchVendor(
-          userMessage,
-          candidateVendors,
-        );
+          if (
+            extractedData.outOfVertical ||
+            (!extractedData.intent &&
+              !extractedData.clarificationNeeded &&
+              !this.isSimpleGreeting(userMessage) &&
+              this.getUnrealisticPropertySizeValue(userMessage, verticalMeta) === null)
+          ) {
+            currentState = 'GREETING';
+            activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
+            assistantReply = this.buildOutOfVerticalReply(
+              userMessage.trim(),
+              verticalName,
+              extractedData.suggestedVerticalName,
+              istTimeStr,
+            );
+            break;
+          }
 
-        if (!matchedVendor) {
+          const clarificationSubject =
+            extractedData.subject || (extractedData.clarificationNeeded ? userMessage.trim() : null);
+          const unrealisticBhk = this.getUnrealisticPropertySizeValue(
+            clarificationSubject || userMessage,
+            verticalMeta,
+          );
+
+          if (extractedData.intent && extractedData.locality) {
+            const matchingBusinesses = await this.getMatchingVendorsForLocality(
+              lead.verticalSlug,
+              extractedData.locality as string,
+              businesses,
+            );
+
+            if (matchingBusinesses.length > 0) {
+              const uiPayload = matchingBusinesses;
+
+              currentState = 'VENDOR_SELECTION';
+              assistantReply = `I found verified providers for **${extractedData.intent}** in **${extractedData.locality}**. Select a provider below or share your contact details:\n\n*(IST: ${istTimeStr})*`;
+
+              lead.metadata = {
+                state: currentState,
+                extractedData,
+                uiComponentType: 'VENDOR_CARDS',
+                uiPayload,
+                quickReplies: [],
+                invalidAttempts: 0,
+                lastPromptMeta: this.buildLastPromptMeta(currentState, [], uiPayload),
+              };
+              await this.leadRepository.save(lead);
+              await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
+
+              return {
+                sessionId,
+                reply: assistantReply,
+                metadata: { state: currentState, extractedData, uiComponentType: 'VENDOR_CARDS', uiPayload, quickReplies: [] },
+              };
+            }
+          }
+
+          if (extractedData.intent) {
+            currentState = 'LOCALITY_PENDING';
+            activeQuickReplies = [];
+            assistantReply = `Understood (**${extractedData.intent}**). Please enter your city or ZIP code where service is required:\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
+
+          if (unrealisticBhk !== null) {
+            extractedData.subject = null;
+            extractedData.clarificationNeeded = true;
+            currentState = 'INTENT_CLARIFICATION';
+            activeQuickReplies = this.getPropertySizeOptions(verticalMeta);
+            assistantReply = `**${unrealisticBhk}BHK** doesn't look like a standard residential layout—did you mean a standard home size like **1BHK–4BHK**, or are you looking for commercial / large-property service?\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
+
+          if (extractedData.clarificationNeeded && clarificationSubject) {
+            extractedData.subject = clarificationSubject;
+            currentState = 'INTENT_CLARIFICATION';
+            activeQuickReplies = this.buildClarificationActions(
+              clarificationSubject,
+              verticalMeta,
+              extractedData.suggestedActions,
+            );
+            assistantReply = `Got it—you mentioned **${clarificationSubject}**. What would you like me to help you with regarding **${clarificationSubject}**—are you looking to purchase/install it, get repair/servicing help, or request a quote?\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
+
+          currentState = 'GREETING';
+          activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
+          assistantReply = `Could you share a bit more detail on what service you need today?\n\n*(IST: ${istTimeStr})*`;
+          break;
+        }
+
+        case 'INTENT_CLARIFICATION': {
+          if (extractedData.extractionFailed) {
+            currentState = 'GREETING';
+            activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
+            assistantReply = `I'm experiencing a brief connection hiccup while processing **"${userMessage.trim()}"**. Please pick one of the **${verticalName}** options below or try again in a moment:\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
+
+          if (extractedData.outOfVertical) {
+            currentState = 'GREETING';
+            activeQuickReplies = await this.verticalPromptService.getQuickRepliesForVertical(lead.verticalSlug);
+            assistantReply = this.buildOutOfVerticalReply(
+              userMessage.trim(),
+              verticalName,
+              extractedData.suggestedVerticalName,
+              istTimeStr,
+            );
+            break;
+          }
+
+          const unrealisticBhk = this.getUnrealisticPropertySizeValue(userMessage, verticalMeta);
+          if (unrealisticBhk !== null) {
+            extractedData.subject = null;
+            currentState = 'INTENT_CLARIFICATION';
+            activeQuickReplies = this.getPropertySizeOptions(verticalMeta);
+            assistantReply = `**${unrealisticBhk}BHK** doesn't look like a standard residential layout—please pick **1BHK–4BHK** or **Commercial / Large Property**:\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
+
+          if (!extractedData.intent) {
+            const updatedSubject = extractedData.subject || userMessage.trim();
+            extractedData.subject = updatedSubject;
+            extractedData.clarificationNeeded = true;
+            currentState = 'INTENT_CLARIFICATION';
+            activeQuickReplies = this.buildClarificationActions(
+              updatedSubject,
+              verticalMeta,
+              extractedData.suggestedActions,
+            );
+            assistantReply = `Got it—**${updatedSubject}**. What service do you need for **${updatedSubject}**?\n\n*(IST: ${istTimeStr})*`;
+            break;
+          }
+
+          const subject = extractedData.subject || previousSubject || '';
+          const actionChoice = extractedData.intent;
+          const combinedIntent =
+            subject && !actionChoice.toLowerCase().includes(subject.toLowerCase())
+              ? `${subject} - ${actionChoice}`
+              : actionChoice;
+
+          extractedData.intent = combinedIntent;
+          extractedData.clarificationNeeded = false;
+
+          if (extractedData.locality) {
+            const matchingBusinesses = await this.getMatchingVendorsForLocality(
+              lead.verticalSlug,
+              extractedData.locality as string,
+              businesses,
+            );
+            if (matchingBusinesses.length > 0) {
+              const uiPayload = matchingBusinesses;
+              currentState = 'VENDOR_SELECTION';
+              assistantReply = `Got it (**${combinedIntent}**). I found verified providers in **${extractedData.locality}**. Select a provider below:\n\n*(IST: ${istTimeStr})*`;
+              lead.metadata = {
+                state: currentState,
+                extractedData,
+                uiComponentType: 'VENDOR_CARDS',
+                uiPayload,
+                quickReplies: [],
+                invalidAttempts: 0,
+                lastPromptMeta: this.buildLastPromptMeta(currentState, [], uiPayload),
+              };
+              await this.leadRepository.save(lead);
+              await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
+              return {
+                sessionId,
+                reply: assistantReply,
+                metadata: { state: currentState, extractedData, uiComponentType: 'VENDOR_CARDS', uiPayload, quickReplies: [] },
+              };
+            }
+          }
+
+          currentState = 'LOCALITY_PENDING';
           activeQuickReplies = [];
-          assistantReply = `Please select one of the listed providers (by clicking a card, typing their name, or entering a number like **1**):\n\n*(IST: ${istTimeStr})*`;
-          lead.metadata = {
-            state: 'VENDOR_SELECTION',
+          assistantReply = `Got it (**${combinedIntent}**). Please enter your city or ZIP code where service is required:\n\n*(IST: ${istTimeStr})*`;
+          break;
+        }
+
+        case 'LOCALITY_PENDING': {
+          const trimmedInput = userMessage.trim();
+          const isValidLocationShape =
+            /^\d{6}$/.test(trimmedInput) || // 6-digit Indian PIN code
+            (/^[a-zA-Z\s.-]{2,40}$/.test(trimmedInput) &&
+              !/\?/.test(trimmedInput) &&
+              !/\b(what|who|where|when|why|how|price|cost|recipe|joke|biryani|tell me|explain|can you|please|help)\b/i.test(
+                trimmedInput,
+              ));
+
+          if (!isValidLocationShape) {
+            delete extractedData.locality;
+            activeQuickReplies = metadata.quickReplies ?? [];
+            assistantReply = `I can only help with **${verticalName}** service bookings. Please enter a valid city, locality/area name, or 6-digit PIN code:\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
+              ...metadata,
+              state: 'LOCALITY_PENDING',
+              extractedData,
+              quickReplies: activeQuickReplies,
+              invalidAttempts: invalidAttempts + 1,
+              lastPromptMeta: this.buildLastPromptMeta(
+                'LOCALITY_PENDING',
+                activeQuickReplies,
+                metadata.uiPayload,
+              ),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+            });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: {
+                ...metadata,
+                state: 'LOCALITY_PENDING',
+                extractedData,
+                quickReplies: activeQuickReplies,
+              },
+            };
+          }
+
+          delete extractedData.subLocality;
+          delete extractedData.resolvedCity;
+          delete extractedData.postalCode;
+          delete extractedData.selectedVendorId;
+          delete extractedData.selectedVendorName;
+          delete extractedData.availableServices;
+          delete extractedData.selectedServiceId;
+          delete extractedData.selectedServiceName;
+          delete extractedData.selectedSlot;
+          extractedData.locality = trimmedInput;
+
+          const transition = await this.resolveStage1Transition({
+            verticalSlug: lead.verticalSlug,
+            verticalMeta,
+            businesses,
             extractedData,
-            uiComponentType: 'VENDOR_CARDS',
-            uiPayload: candidateVendors,
-            quickReplies: [],
-            invalidAttempts: invalidAttempts + 1,
+            istTimeStr,
+          });
+
+          currentState = transition.state;
+          assistantReply = transition.reply;
+          activeQuickReplies = transition.quickReplies ?? [];
+
+          lead.metadata = {
+            ...metadata,
+            state: currentState,
+            extractedData,
+            uiComponentType: transition.uiComponentType ?? undefined,
+            uiPayload: transition.uiPayload ?? undefined,
+            quickReplies: activeQuickReplies,
+            invalidAttempts: 0,
             lastPromptMeta: this.buildLastPromptMeta(
-              'VENDOR_SELECTION',
-              [],
-              candidateVendors,
+              currentState,
+              activeQuickReplies,
+              transition.uiPayload,
             ),
           };
+
           await this.leadRepository.save(lead);
-          await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
+          await this.messageRepository.save({
+            sessionId,
+            sender: 'assistant',
+            content: assistantReply,
+            extractedData,
+          });
+
           return {
             sessionId,
             reply: assistantReply,
             metadata: {
+              state: currentState,
+              extractedData,
+              uiComponentType: transition.uiComponentType ?? undefined,
+              uiPayload: transition.uiPayload ?? undefined,
+              quickReplies: activeQuickReplies,
+            },
+          };
+        }
+
+        case 'VENDOR_SELECTION': {
+          const candidateVendors =
+            Array.isArray(metadata.uiPayload) && metadata.uiPayload.length > 0
+              ? metadata.uiPayload
+              : Array.isArray(metadata.quickReplies) && metadata.quickReplies.length > 0
+                ? metadata.quickReplies
+                  .map((name: string) =>
+                    businesses.find((b) => b.name.toLowerCase() === name.toLowerCase()),
+                  )
+                  .filter(Boolean)
+                : businesses;
+
+          const matchedVendor = this.chatStage2Service.matchVendor(
+            userMessage,
+            candidateVendors,
+          );
+
+          if (!matchedVendor) {
+            const wantsCallback =
+              /\b(call\s*(me|us)\s*(back)?|request\s*(a\s*)?callback|speak\s*(to|with)\s*(someone|an?\s*(agent|specialist|human|advisor))|talk\s*(to|with)\s*(someone|an?\s*(agent|specialist|human|advisor)))\b/i.test(
+                userMessage,
+              );
+
+            if (wantsCallback) {
+              currentState = 'CALLBACK_CAPTURE';
+              assistantReply = `Sure! Please share your 10-digit mobile number and our team will call you back shortly:\n\n*(IST: ${istTimeStr})*`;
+              lead.metadata = {
+                state: currentState,
+                extractedData,
+                quickReplies: [],
+                invalidAttempts: 0,
+                lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+              };
+              await this.leadRepository.save(lead);
+              await this.messageRepository.save({
+                sessionId,
+                sender: 'assistant',
+                content: assistantReply,
+              });
+              return {
+                sessionId,
+                reply: assistantReply,
+                metadata: { state: currentState, extractedData, quickReplies: [] },
+              };
+            }
+
+            activeQuickReplies = [];
+            assistantReply = `Please select one of the listed providers (by clicking a card, typing their name, or entering a number like **1**):\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
               state: 'VENDOR_SELECTION',
               extractedData,
               uiComponentType: 'VENDOR_CARDS',
               uiPayload: candidateVendors,
               quickReplies: [],
-            },
-          };
-        }
+              invalidAttempts: invalidAttempts + 1,
+              lastPromptMeta: this.buildLastPromptMeta(
+                'VENDOR_SELECTION',
+                [],
+                candidateVendors,
+              ),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+            });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: {
+                state: 'VENDOR_SELECTION',
+                extractedData,
+                uiComponentType: 'VENDOR_CARDS',
+                uiPayload: candidateVendors,
+                quickReplies: [],
+              },
+            };
+          }
 
-        extractedData.selectedVendorId = matchedVendor.id;
-        extractedData.selectedVendorName = matchedVendor.name;
+          extractedData.selectedVendorId = matchedVendor.id;
+          extractedData.selectedVendorName = matchedVendor.name;
 
-        const rawServices = await this.serviceRepository.find({
-          where: { businessId: matchedVendor.id },
-        });
-        const filteredServices = this.chatStage2Service.filterServicesForIntent(
-          rawServices,
-          extractedData.serviceIntent || extractedData.intent,
-          verticalMeta?.serviceFilterKeywords,
-        );
-
-        if (filteredServices.length > 0) {
-          extractedData.availableServices = filteredServices.map((s) => ({
-            id: s.id,
-            name: s.name,
-            basePrice: s.basePrice,
-          }));
-          currentState = 'SERVICE_SELECTION';
-          activeQuickReplies = filteredServices.map((s) =>
-            s.basePrice ? `${s.name} (₹${s.basePrice})` : s.name,
-          );
-          assistantReply = `You selected **${matchedVendor.name}**. Which service package would you like?\n\n*(IST: ${istTimeStr})*`;
-          lead.metadata = {
-            state: currentState,
-            extractedData,
-            quickReplies: activeQuickReplies,
-            invalidAttempts: 0,
-            lastPromptMeta: this.buildLastPromptMeta(currentState, activeQuickReplies),
-          };
-          await this.leadRepository.save(lead);
-          await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-          return {
-            sessionId,
-            reply: assistantReply,
-            metadata: { state: currentState, extractedData, quickReplies: activeQuickReplies },
-          };
-        }
-
-        // 0 services -> skip directly to SLOT_SELECTION
-        const slotTransition = await this.buildSlotSelectionTransition({
-          vendorId: matchedVendor.id,
-          vendorName: matchedVendor.name,
-          extractedData,
-          istTimeStr,
-        });
-
-        currentState = slotTransition.state;
-        assistantReply = slotTransition.reply;
-        activeQuickReplies = slotTransition.quickReplies;
-        lead.metadata = {
-          state: currentState,
-          extractedData,
-          uiComponentType: slotTransition.uiComponentType,
-          uiPayload: slotTransition.uiPayload,
-          quickReplies: activeQuickReplies,
-          invalidAttempts: 0,
-          lastPromptMeta: this.buildLastPromptMeta(
-            currentState,
-            activeQuickReplies,
-            slotTransition.uiPayload,
-          ),
-        };
-        await this.leadRepository.save(lead);
-        await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-        return {
-          sessionId,
-          reply: assistantReply,
-          metadata: {
-            state: currentState,
-            extractedData,
-            uiComponentType: slotTransition.uiComponentType,
-            uiPayload: slotTransition.uiPayload,
-            quickReplies: activeQuickReplies,
-          },
-        };
-      }
-
-      case 'SERVICE_SELECTION': {
-        const availableServices = Array.isArray(extractedData.availableServices)
-          ? extractedData.availableServices
-          : [];
-
-        const matchedService = this.chatStage2Service.matchService(
-          userMessage,
-          availableServices,
-        );
-
-        if (!matchedService) {
-          activeQuickReplies = availableServices.map((s: any) =>
-            s.basePrice ? `${s.name} (₹${s.basePrice})` : s.name,
-          );
-          assistantReply = `Please choose one of the available service packages (or type its number like **1**):\n\n*(IST: ${istTimeStr})*`;
-          lead.metadata = {
-            state: 'SERVICE_SELECTION',
-            extractedData,
-            quickReplies: activeQuickReplies,
-            invalidAttempts: invalidAttempts + 1,
-            lastPromptMeta: this.buildLastPromptMeta('SERVICE_SELECTION', activeQuickReplies),
-          };
-          await this.leadRepository.save(lead);
-          await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
-          return {
-            sessionId,
-            reply: assistantReply,
-            metadata: { state: 'SERVICE_SELECTION', extractedData, quickReplies: activeQuickReplies },
-          };
-        }
-
-        extractedData.selectedServiceId = matchedService.id;
-        extractedData.selectedService = matchedService.name;
-        extractedData.selectedServicePrice = matchedService.basePrice ?? null;
-        extractedData.selectedServiceDurationMinutes = matchedService.durationMinutes ?? 60;
-
-        const slotTransition = await this.buildSlotSelectionTransition({
-          vendorId: extractedData.selectedVendorId,
-          vendorName: extractedData.selectedVendorName || 'your provider',
-          serviceName: matchedService.name,
-          durationMinutes: extractedData.selectedServiceDurationMinutes,
-          extractedData,
-          istTimeStr,
-        });
-
-        currentState = slotTransition.state;
-        assistantReply = slotTransition.reply;
-        activeQuickReplies = slotTransition.quickReplies;
-        lead.metadata = {
-          state: currentState,
-          extractedData,
-          uiComponentType: slotTransition.uiComponentType,
-          uiPayload: slotTransition.uiPayload,
-          quickReplies: activeQuickReplies,
-          invalidAttempts: 0,
-          lastPromptMeta: this.buildLastPromptMeta(
-            currentState,
-            activeQuickReplies,
-            slotTransition.uiPayload,
-          ),
-        };
-        await this.leadRepository.save(lead);
-        await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-        return {
-          sessionId,
-          reply: assistantReply,
-          metadata: {
-            state: currentState,
-            extractedData,
-            uiComponentType: slotTransition.uiComponentType,
-            uiPayload: slotTransition.uiPayload,
-            quickReplies: activeQuickReplies,
-          },
-        };
-      }
-
-      case 'SLOT_SELECTION': {
-        const availableSlots: Stage2SlotOption[] = Array.isArray(extractedData.availableSlots)
-          ? extractedData.availableSlots
-          : [];
-
-        const matchedSlot = this.chatStage2Service.matchSlot(
-          userMessage,
-          availableSlots,
-        );
-
-        if (!matchedSlot) {
-          activeQuickReplies = availableSlots.map((s) => s.label);
-          assistantReply = `Please choose one of the available time slots (or type a number like **1**):\n\n*(IST: ${istTimeStr})*`;
-          lead.metadata = {
-            state: 'SLOT_SELECTION',
-            extractedData,
-            uiComponentType: 'SLOT_CHIPS',
-            uiPayload: availableSlots,
-            quickReplies: activeQuickReplies,
-            invalidAttempts: invalidAttempts + 1,
-            lastPromptMeta: this.buildLastPromptMeta(
-              'SLOT_SELECTION',
-              activeQuickReplies,
-              availableSlots,
-            ),
-          };
-          await this.leadRepository.save(lead);
-          await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
-          return {
-            sessionId,
-            reply: assistantReply,
-            metadata: {
-              state: 'SLOT_SELECTION',
-              extractedData,
-              uiComponentType: 'SLOT_CHIPS',
-              uiPayload: availableSlots,
-              quickReplies: activeQuickReplies,
-            },
-          };
-        }
-
-        extractedData.selectedSlot = matchedSlot;
-        currentState = 'CONTACT_PENDING';
-        activeQuickReplies = [];
-        assistantReply = `Slot reserved: **${matchedSlot.label}** with **${extractedData.selectedVendorName}**. Please share your full name and 10-digit mobile number to confirm your booking:\n\n*(IST: ${istTimeStr})*`;
-        lead.metadata = {
-          state: currentState,
-          extractedData,
-          quickReplies: [],
-          invalidAttempts: 0,
-          lastPromptMeta: this.buildLastPromptMeta(currentState, []),
-        };
-        await this.leadRepository.save(lead);
-        await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-        return {
-          sessionId,
-          reply: assistantReply,
-          metadata: { state: currentState, extractedData, quickReplies: [] },
-        };
-      }
-
-      case 'VERTICAL_QUALIFIER_PENDING': {
-        const activeKey = metadata.lastPromptMeta?.activeQualifierKey;
-        const activeQuestion =
-          verticalMeta?.qualifierQuestions?.find((q) => q.key === activeKey) ??
-          this.chatStage1Service.getNextPendingQualifier(
-            verticalMeta,
+          const rawServices = await this.serviceRepository.find({
+            where: { businessId: matchedVendor.id },
+          });
+          const filteredServices = this.chatStage2Service.filterServicesForIntent(
+            rawServices,
             extractedData.serviceIntent || extractedData.intent,
-            extractedData.verticalAttributes,
+            verticalMeta?.serviceFilterKeywords,
           );
+          const uniqueServices = dedupeServices(filteredServices);
 
-        if (activeQuestion) {
-          const validation = this.chatStage1Service.validateQualifierAnswer(
-            activeQuestion,
-            userMessage,
-          );
-
-          if (!validation.valid) {
-            currentState = 'VERTICAL_QUALIFIER_PENDING';
-            activeQuickReplies = Array.isArray(activeQuestion.options)
-              ? [...activeQuestion.options]
-              : [];
-            assistantReply = `Please choose a valid option for: **${activeQuestion.prompt}**\n\n*(IST: ${istTimeStr})*`;
+          if (uniqueServices.length > 0) {
+            extractedData.availableServices = uniqueServices.map((s) => ({
+              id: s.id,
+              name: s.name,
+              basePrice: s.basePrice,
+            }));
+            currentState = 'SERVICE_SELECTION';
+            activeQuickReplies = uniqueServices.map((s) =>
+              s.basePrice ? `${s.name} (₹${s.basePrice})` : s.name,
+            );
+            assistantReply = `You selected **${matchedVendor.name}**. Which service package would you like?\n\n*(IST: ${istTimeStr})*`;
             lead.metadata = {
               state: currentState,
               extractedData,
               quickReplies: activeQuickReplies,
-              invalidAttempts: invalidAttempts + 1,
-              lastPromptMeta: this.buildLastPromptMeta(
-                currentState,
-                activeQuickReplies,
-                undefined,
-                activeQuestion.key,
-              ),
+              invalidAttempts: 0,
+              lastPromptMeta: this.buildLastPromptMeta(currentState, activeQuickReplies),
             };
             await this.leadRepository.save(lead);
-            await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+              extractedData,
+            });
             return {
               sessionId,
               reply: assistantReply,
@@ -1646,83 +1766,240 @@ export class ChatService {
             };
           }
 
-          extractedData.verticalAttributes = {
-            ...(extractedData.verticalAttributes || {}),
-            [activeQuestion.key]: validation.normalizedValue,
+          // 0 unique services -> skip directly to SLOT_SELECTION
+          const slotTransition = await this.buildSlotSelectionTransition({
+            vendorId: matchedVendor.id,
+            vendorName: matchedVendor.name,
+            extractedData,
+            istTimeStr,
+          });
+
+          currentState = slotTransition.state;
+          assistantReply = slotTransition.reply;
+          activeQuickReplies = slotTransition.quickReplies;
+          lead.metadata = {
+            state: currentState,
+            extractedData,
+            uiComponentType: slotTransition.uiComponentType,
+            uiPayload: slotTransition.uiPayload,
+            quickReplies: activeQuickReplies,
+            invalidAttempts: 0,
+            lastPromptMeta: this.buildLastPromptMeta(
+              currentState,
+              activeQuickReplies,
+              slotTransition.uiPayload,
+            ),
+          };
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({
+            sessionId,
+            sender: 'assistant',
+            content: assistantReply,
+            extractedData,
+          });
+          return {
+            sessionId,
+            reply: assistantReply,
+            metadata: {
+              state: currentState,
+              extractedData,
+              uiComponentType: slotTransition.uiComponentType,
+              uiPayload: slotTransition.uiPayload,
+              quickReplies: activeQuickReplies,
+            },
           };
         }
 
-        const transition = await this.resolveStage1Transition({
-          verticalSlug: lead.verticalSlug,
-          verticalMeta,
-          businesses,
-          extractedData,
-          istTimeStr,
-        });
+        case 'SLOT_SELECTION': {
+          const availableSlots: Stage2SlotOption[] = Array.isArray(extractedData.availableSlots)
+            ? extractedData.availableSlots
+            : [];
 
-        currentState = transition.state;
-        assistantReply = transition.reply;
-        activeQuickReplies = transition.quickReplies;
-        lead.metadata = {
-          state: currentState,
-          extractedData,
-          uiComponentType: transition.uiComponentType,
-          uiPayload: transition.uiPayload,
-          quickReplies: activeQuickReplies,
-          invalidAttempts: 0,
-          lastPromptMeta: this.buildLastPromptMeta(
-            currentState,
-            activeQuickReplies,
-            transition.uiPayload,
-            transition.activeQualifierKey,
-          ),
-        };
-        await this.leadRepository.save(lead);
-        await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
-        return {
-          sessionId,
-          reply: assistantReply,
-          metadata: {
+          const matchedSlot = this.chatStage2Service.matchSlot(
+            userMessage,
+            availableSlots,
+          );
+
+          if (!matchedSlot) {
+            activeQuickReplies = availableSlots.map((s) => s.label);
+            assistantReply = `Please choose one of the available time slots (or type a number like **1**):\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
+              state: 'SLOT_SELECTION',
+              extractedData,
+              uiComponentType: 'SLOT_CHIPS',
+              uiPayload: availableSlots,
+              quickReplies: activeQuickReplies,
+              invalidAttempts: invalidAttempts + 1,
+              lastPromptMeta: this.buildLastPromptMeta(
+                'SLOT_SELECTION',
+                activeQuickReplies,
+                availableSlots,
+              ),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: {
+                state: 'SLOT_SELECTION',
+                extractedData,
+                uiComponentType: 'SLOT_CHIPS',
+                uiPayload: availableSlots,
+                quickReplies: activeQuickReplies,
+              },
+            };
+          }
+
+          extractedData.selectedSlot = matchedSlot;
+          currentState = 'CONTACT_PENDING';
+          activeQuickReplies = [];
+          assistantReply = `Slot reserved: **${matchedSlot.label}** with **${extractedData.selectedVendorName}**. Please share your full name and 10-digit mobile number to confirm your booking:\n\n*(IST: ${istTimeStr})*`;
+          lead.metadata = {
+            state: currentState,
+            extractedData,
+            quickReplies: [],
+            invalidAttempts: 0,
+            lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+          };
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
+          return {
+            sessionId,
+            reply: assistantReply,
+            metadata: { state: currentState, extractedData, quickReplies: [] },
+          };
+        }
+
+        case 'VERTICAL_QUALIFIER_PENDING': {
+          const activeKey = metadata.lastPromptMeta?.activeQualifierKey;
+          const activeQuestion =
+            verticalMeta?.qualifierQuestions?.find((q) => q.key === activeKey) ??
+            this.chatStage1Service.getNextPendingQualifier(
+              verticalMeta,
+              extractedData.serviceIntent || extractedData.intent,
+              extractedData.verticalAttributes,
+            );
+
+          if (activeQuestion) {
+            const validation = this.chatStage1Service.validateQualifierAnswer(
+              activeQuestion,
+              userMessage,
+            );
+
+            if (!validation.valid) {
+              currentState = 'VERTICAL_QUALIFIER_PENDING';
+              activeQuickReplies = Array.isArray(activeQuestion.options)
+                ? [...activeQuestion.options]
+                : [];
+              assistantReply = `Please choose a valid option for: **${activeQuestion.prompt}**\n\n*(IST: ${istTimeStr})*`;
+              lead.metadata = {
+                state: currentState,
+                extractedData,
+                quickReplies: activeQuickReplies,
+                invalidAttempts: invalidAttempts + 1,
+                lastPromptMeta: this.buildLastPromptMeta(
+                  currentState,
+                  activeQuickReplies,
+                  undefined,
+                  activeQuestion.key,
+                ),
+              };
+              await this.leadRepository.save(lead);
+              await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
+              return {
+                sessionId,
+                reply: assistantReply,
+                metadata: { state: currentState, extractedData, quickReplies: activeQuickReplies },
+              };
+            }
+
+            extractedData.verticalAttributes = {
+              ...(extractedData.verticalAttributes || {}),
+              [activeQuestion.key]: validation.normalizedValue,
+            };
+          }
+
+          const transition = await this.resolveStage1Transition({
+            verticalSlug: lead.verticalSlug,
+            verticalMeta,
+            businesses,
+            extractedData,
+            istTimeStr,
+          });
+
+          currentState = transition.state;
+          assistantReply = transition.reply;
+          activeQuickReplies = transition.quickReplies;
+          lead.metadata = {
             state: currentState,
             extractedData,
             uiComponentType: transition.uiComponentType,
             uiPayload: transition.uiPayload,
             quickReplies: activeQuickReplies,
-          },
-        };
+            invalidAttempts: 0,
+            lastPromptMeta: this.buildLastPromptMeta(
+              currentState,
+              activeQuickReplies,
+              transition.uiPayload,
+              transition.activeQualifierKey,
+            ),
+          };
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply, extractedData });
+          return {
+            sessionId,
+            reply: assistantReply,
+            metadata: {
+              state: currentState,
+              extractedData,
+              uiComponentType: transition.uiComponentType,
+              uiPayload: transition.uiPayload,
+              quickReplies: activeQuickReplies,
+            },
+          };
+        }
+
+        case 'EXPANSION_CAPTURE':
+        case 'CALLBACK_CAPTURE':
+        case 'CONTACT_PENDING': {
+          activeQuickReplies = [];
+          assistantReply = `Please share your full name and 10-digit mobile phone number so our specialist can finalize your request:\n\n*(IST: ${istTimeStr})*`;
+          break;
+        }
+
+        default: {
+          currentState = 'CONTACT_PENDING';
+          activeQuickReplies = [];
+          assistantReply = `Please share your full name and 10-digit mobile phone number so our specialist can finalize your request:\n\n*(IST: ${istTimeStr})*`;
+          break;
+        }
       }
 
-      case 'EXPANSION_CAPTURE':
-      case 'CALLBACK_CAPTURE':
-      case 'CONTACT_PENDING': {
-        activeQuickReplies = [];
-        assistantReply = `Please share your full name and 10-digit mobile phone number so our specialist can finalize your request:\n\n*(IST: ${istTimeStr})*`;
-        break;
-      }
+      lead.metadata = {
+        state: currentState,
+        extractedData,
+        quickReplies: activeQuickReplies,
+        invalidAttempts: 0,
+        lastPromptMeta: this.buildLastPromptMeta(currentState, activeQuickReplies),
+      };
+      await this.leadRepository.save(lead);
+      await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
 
-      default: {
-        currentState = 'CONTACT_PENDING';
-        activeQuickReplies = [];
-        assistantReply = `Please share your full name and 10-digit mobile phone number so our specialist can finalize your request:\n\n*(IST: ${istTimeStr})*`;
-        break;
-      }
+      return {
+        sessionId,
+        reply: assistantReply,
+        metadata: { state: currentState, extractedData, quickReplies: activeQuickReplies },
+      };
+    } catch (err) {
+      this.logger.error(
+        `Failed processing message for session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        err instanceof Error ? err.stack : undefined,
+      );
+      throw err;
+    } finally {
+      await this.releaseSessionLock(sessionId, lockToken);
     }
-
-    lead.metadata = {
-      state: currentState,
-      extractedData,
-      quickReplies: activeQuickReplies,
-      invalidAttempts: 0,
-      lastPromptMeta: this.buildLastPromptMeta(currentState, activeQuickReplies),
-    };
-    await this.leadRepository.save(lead);
-    await this.messageRepository.save({ sessionId, sender: 'assistant', content: assistantReply });
-
-    return {
-      sessionId,
-      reply: assistantReply,
-      metadata: { state: currentState, extractedData, quickReplies: activeQuickReplies },
-    };
   }
 
   async processServiceOrContact(

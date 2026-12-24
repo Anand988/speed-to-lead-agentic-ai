@@ -3,19 +3,30 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job } from 'bullmq';
 import { Logger } from '@nestjs/common';
 
+export interface LeadDispatchJobData {
+  leadId: string;
+  vendorId?: string;
+  selectedVendorId?: string;
+  selectedVendorName?: string;
+  tenantId?: string;
+}
+
 @Processor('lead-dispatch')
 export class DispatchProcessor extends WorkerHost {
   private readonly logger = new Logger(DispatchProcessor.name);
 
-  async process(job: Job<{ leadId: string; vendorId: string; tenantId: string }>): Promise<any> {
-    const { leadId, vendorId } = job.data;
-    this.logger.log(`Dispatching lead ${leadId} to vendor ${vendorId}...`);
+  async process(job: Job<LeadDispatchJobData>): Promise<any> {
+    const { leadId, vendorId, selectedVendorId, selectedVendorName } = job.data;
+    const vendorLabel = selectedVendorName || selectedVendorId || vendorId || 'Assigned Provider';
+    const effectiveVendorId = selectedVendorId || vendorId || '';
+
+    this.logger.log(`Dispatching lead ${leadId} to vendor ${vendorLabel}...`);
 
     // Simulate checking vendor acknowledgment within time window (e.g., 15 mins)
-    const acknowledged = await this.checkVendorAcknowledgment(leadId, vendorId);
+    const acknowledged = await this.checkVendorAcknowledgment(leadId, effectiveVendorId);
 
     if (!acknowledged) {
-      this.logger.warn(`Vendor ${vendorId} missed lead ${leadId}. Triggering fallback re-routing...`);
+      this.logger.warn(`Vendor ${vendorLabel} missed lead ${leadId}. Triggering fallback re-routing...`);
       await this.triggerFallbackRouting(leadId);
       return { status: 'RE_ROUTED', leadId };
     }
@@ -26,7 +37,7 @@ export class DispatchProcessor extends WorkerHost {
 
   private async checkVendorAcknowledgment(leadId: string, vendorId: string): Promise<boolean> {
     // Database query logic to check if vendor accepted in agent portal
-    return true; 
+    return true;
   }
 
   private async triggerFallbackRouting(leadId: string): Promise<void> {
