@@ -233,6 +233,106 @@ export class ChatGuardService {
       };
     }
 
+    const isSixDigitPin = /^\d{6}$/.test(trimmed);
+    const currentPinOrLocality = String(
+      collectedData.postalCode ||
+      collectedData.locality ||
+      collectedData.resolvedCity ||
+      '',
+    ).trim();
+
+    if (
+      state !== 'LOCALITY_PENDING' &&
+      isSixDigitPin &&
+      trimmed !== currentPinOrLocality
+    ) {
+      const cleanedData = this.invalidateDownstreamData(
+        collectedData,
+        'LOCALITY_PENDING',
+      );
+      cleanedData.postalCode = trimmed;
+      cleanedData.locality = trimmed;
+
+      return {
+        action: 'NAV_BACKTRACK',
+        httpStatus: 200,
+        targetState: 'LOCALITY_PENDING',
+        reply: {
+          message: `Updating location to **${trimmed}**...`,
+          nextState: 'LOCALITY_PENDING',
+          updatedCollectedData: cleanedData,
+          resetInvalidAttempts: true,
+        },
+      };
+    }
+
+    const wantsLocationChange =
+      /\b(change|switch|update|modify|edit|try|different|another|other|new)\b.{0,30}\b(pin(\s*code)?|pincode|zip(\s*code)?|location|locality|area|city)\b/i.test(
+        trimmed,
+      );
+
+    if (
+      !isSixDigitPin &&
+      wantsLocationChange &&
+      state !== 'LOCALITY_PENDING'
+    ) {
+      const cleanedData = this.invalidateDownstreamData(
+        collectedData,
+        'LOCALITY_PENDING',
+      );
+      delete cleanedData.postalCode;
+      delete cleanedData.locality;
+
+      return {
+        action: 'NAV_BACKTRACK',
+        httpStatus: 200,
+        targetState: 'LOCALITY_PENDING',
+        reply: {
+          message:
+            'Sure! Please enter the new city or 6-digit PIN code where you need the service:',
+          nextState: 'LOCALITY_PENDING',
+          updatedCollectedData: cleanedData,
+          resetInvalidAttempts: true,
+        },
+      };
+    }
+
+    const wantsVendorChange =
+      /\b(change|switch|update|modify|edit|different|another|other|new)\b.{0,30}\b(vendor|provider|company|business|cleaner|specialist|agency|service\s*provider)\b/i.test(
+        trimmed,
+      );
+
+    if (
+      wantsVendorChange &&
+      state !== 'VENDOR_SELECTION' &&
+      state !== 'LOCALITY_PENDING' &&
+      state !== 'GREETING'
+    ) {
+      const cleanedData = this.invalidateDownstreamData(
+        collectedData,
+        'VENDOR_SELECTION',
+      );
+      delete cleanedData.selectedVendorId;
+      delete cleanedData.selectedVendorName;
+      delete cleanedData.selectedServiceId;
+      delete cleanedData.selectedServiceName;
+      delete cleanedData.availableServices;
+      delete cleanedData.selectedSlot;
+
+      return {
+        action: 'NAV_BACKTRACK',
+        httpStatus: 200,
+        targetState: 'VENDOR_SELECTION',
+        reply: {
+          message:
+            'Sure! Let’s pick another provider from the list for your location:',
+          nextState: 'VENDOR_SELECTION',
+          updatedCollectedData: cleanedData,
+          resetInvalidAttempts: true,
+        },
+      };
+    }
+
     // ------------------------------------------------------------------
     // LAYER 3A: State-Aware Positive Match (0 Tokens)
     // ------------------------------------------------------------------
