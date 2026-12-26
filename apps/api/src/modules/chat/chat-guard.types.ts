@@ -104,13 +104,13 @@ export interface Layer4ClassificationResult {
   extractedValue?: string;
   extractedFields?: Record<string, string>;
   targetField?:
-    | 'serviceIntent'
-    | 'verticalAttributes'
-    | 'locality'
-    | 'business'
-    | 'service'
-    | 'slot'
-    | 'customerDetails';
+  | 'serviceIntent'
+  | 'verticalAttributes'
+  | 'locality'
+  | 'business'
+  | 'service'
+  | 'slot'
+  | 'customerDetails';
   suggestedVerticalSlug?: string | null;
 }
 
@@ -127,54 +127,54 @@ export interface GuardReplyPayload {
 
 export type GuardDecision =
   | {
-      action: 'BLOCK_TERMINAL';
-      httpStatus: 200;
-      reply: GuardReplyPayload;
-    }
+    action: 'BLOCK_TERMINAL';
+    httpStatus: 200;
+    reply: GuardReplyPayload;
+  }
   | {
-      action: 'BLOCK_SECURITY';
-      httpStatus: 400;
-      errorCode: 'MAX_LENGTH_EXCEEDED' | 'CONTROL_CHARS' | 'INJECTION_DETECTED';
+    action: 'BLOCK_SECURITY';
+    httpStatus: 400;
+    errorCode: 'MAX_LENGTH_EXCEEDED' | 'CONTROL_CHARS' | 'INJECTION_DETECTED';
+    message: string;
+  }
+  | {
+    action: 'BLOCK_NSFW';
+    httpStatus: 200;
+    reply: GuardReplyPayload;
+  }
+  | {
+    action: 'NAV_RESET';
+    httpStatus: 200;
+    reply: GuardReplyPayload;
+  }
+  | {
+    action: 'NAV_BACKTRACK';
+    httpStatus: 200;
+    targetState: BacktrackTargetState;
+    reply: GuardReplyPayload;
+  }
+  | {
+    action: 'POSITIVE_MATCH';
+    matchedValue?: unknown;
+    extractedFields?: Record<string, unknown>;
+  }
+  | {
+    action: 'REJECT_GIBBERISH';
+    httpStatus: 200;
+    rule: 'G1_EMPTY_OR_MICRO' | 'G2_REPETITION' | 'G3_KEYBOARD_OR_CONSONANTS' | 'G4_UNEXPECTED_DIGITS';
+    reply: GuardReplyPayload;
+  }
+  | {
+    action: 'LLM_CLASSIFY_NEEDED';
+    context: {
+      verticalSlug: string;
+      verticalName: string;
+      currentState: ChatState;
+      expectedInput: ExpectedInputKind;
+      collectedSummary: Record<string, unknown>;
       message: string;
-    }
-  | {
-      action: 'BLOCK_NSFW';
-      httpStatus: 200;
-      reply: GuardReplyPayload;
-    }
-  | {
-      action: 'NAV_RESET';
-      httpStatus: 200;
-      reply: GuardReplyPayload;
-    }
-  | {
-      action: 'NAV_BACKTRACK';
-      httpStatus: 200;
-      targetState: BacktrackTargetState;
-      reply: GuardReplyPayload;
-    }
-  | {
-      action: 'POSITIVE_MATCH';
-      matchedValue?: unknown;
-      extractedFields?: Record<string, unknown>;
-    }
-  | {
-      action: 'REJECT_GIBBERISH';
-      httpStatus: 200;
-      rule: 'G1_EMPTY_OR_MICRO' | 'G2_REPETITION' | 'G3_KEYBOARD_OR_CONSONANTS' | 'G4_UNEXPECTED_DIGITS';
-      reply: GuardReplyPayload;
-    }
-  | {
-      action: 'LLM_CLASSIFY_NEEDED';
-      context: {
-        verticalSlug: string;
-        verticalName: string;
-        currentState: ChatState;
-        expectedInput: ExpectedInputKind;
-        collectedSummary: Record<string, unknown>;
-        message: string;
-      };
     };
+  };
 
 export const TERMINAL_CHAT_STATES: ReadonlySet<ChatState> = new Set<ChatState>([
   'CONFIRMED',
@@ -207,6 +207,13 @@ export const EXPLICIT_BACKTRACK_MAP: Record<string, BacktrackTargetState> = {
   'change city': 'LOCALITY_PENDING',
   'change business': 'VENDOR_SELECTION',
   'change vendor': 'VENDOR_SELECTION',
+  're select vendor': 'VENDOR_SELECTION',
+  're-select vendor': 'VENDOR_SELECTION',
+  'reselect vendor': 'VENDOR_SELECTION',
+  'switch vendor': 'VENDOR_SELECTION',
+  'switch provider': 'VENDOR_SELECTION',
+  'pick another vendor': 'VENDOR_SELECTION',
+  'pick another provider': 'VENDOR_SELECTION',
   'all businesses': 'VENDOR_SELECTION',
   'other providers': 'VENDOR_SELECTION',
   'change service': 'BUSINESS_SERVICE_SELECTION',

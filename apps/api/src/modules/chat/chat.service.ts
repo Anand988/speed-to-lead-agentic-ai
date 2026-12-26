@@ -116,6 +116,36 @@ export class ChatService {
     }
   }
 
+  private buildGracefulSwitchPrefix(params: {
+    kind: 'pin' | 'vendor';
+    nextValue: string;
+    previousValue?: string;
+    hadPriorVendor?: boolean;
+    hadPriorServiceOrSlot?: boolean;
+  }): string {
+    const {
+      kind,
+      nextValue,
+      previousValue,
+      hadPriorVendor,
+      hadPriorServiceOrSlot,
+    } = params;
+
+    if (kind === 'vendor') {
+      return previousValue
+        ? `Switched from **${previousValue}** to **${nextValue}**. `
+        : `Switched to **${nextValue}**. `;
+    }
+
+    if (hadPriorServiceOrSlot) {
+      return `Updated your location to **${nextValue}** and cleared your previous provider/package selection so availability stays accurate.\n\n`;
+    }
+    if (hadPriorVendor) {
+      return `Updated your location to **${nextValue}** and cleared your previous provider selection.\n\n`;
+    }
+    return `Updated your location to **${nextValue}**.\n\n`;
+  }
+
   private async resolveStage1Transition(params: {
     verticalSlug: string;
     verticalMeta: VerticalMetadataConfig | null;
@@ -1078,23 +1108,288 @@ export class ChatService {
       }
 
       if (guardDecision.action === 'NAV_BACKTRACK') {
+
+        const prevExtracted = { ...extractedData } as Record<string, unknown>;
+        const prevVendorName = String(
+          prevExtracted.selectedVendorName || prevExtracted.selectedBusinessName || '',
+        ).trim();
+        const hadPriorVendor = Boolean(
+          prevVendorName || prevExtracted.selectedVendorId,
+        );
+        const hadPriorServiceOrSlot = Boolean(
+          prevExtracted.selectedService ||
+          prevExtracted.selectedServiceId ||
+          prevExtracted.selectedSlot,
+        );
+
         currentState = this.fromBacktrackTarget(guardDecision.targetState);
         extractedData = { ...(guardDecision.reply.updatedCollectedData || {}) };
 
+        const incomingPin = String(
+          extractedData.postalCode || extractedData.locality || '',
+        ).trim();
+        const isPinOverride =
+          guardDecision.targetState === 'LOCALITY_PENDING' &&
+          /^\d{6}$/.test(incomingPin);
+
         if (guardDecision.targetState === 'LOCALITY_PENDING') {
-          delete extractedData.locality;
+
+          if (isPinOverride) {
+            extractedData.locality = incomingPin;
+            extractedData.postalCode = incomingPin;
+          } else {
+            delete extractedData.locality;
+            delete extractedData.postalCode;
+          }
           delete extractedData.selectedVendorId;
           delete extractedData.selectedVendorName;
+          delete extractedData.availableServices;
           delete extractedData.selectedService;
+          delete extractedData.selectedServiceId;
+          delete extractedData.selectedServiceName;
+          delete extractedData.availableSlots;
+          delete extractedData.selectedSlot;
         } else if (guardDecision.targetState === 'VENDOR_SELECTION') {
           delete extractedData.selectedVendorId;
           delete extractedData.selectedVendorName;
+          delete extractedData.availableServices;
           delete extractedData.selectedService;
+          delete extractedData.selectedServiceId;
+          delete extractedData.selectedServiceName;
+          delete extractedData.availableSlots;
+          delete extractedData.selectedSlot;
+
+          const activePostal = String(extractedData.postalCode || '').trim();
+          const activeLocality = String(
+            extractedData.locality || extractedData.resolvedCity || '',
+          ).trim();
+
+          let matchingLocalities: any[] = [];
+          if (activePostal || activeLocality) {
+            try {
+              const allLocalities = await this.localityRepository.find({
+                where: { isActive: true } as any,
+              });
+              const normalizedLocality = activeLocality.toLowerCase();
+
+              matchingLocalities = allLocalities.filter((loc: any) => {
+                const pins: string[] = Array.isArray(loc.postalCodes)
+                  ? loc.postalCodes.map((p: any) => String(p).trim())
+                  : [];
+                const aliases: string[] = Array.isArray(loc.aliases)
+                  ? loc.aliases.map((a: any) => String(a).trim().toLowerCase())
+                  : [];
+                const name = String(loc.name || '').trim().toLowerCase();
+
+                const pinMatch = Boolean(activePostal && pins.includes(activePostal));
+                const nameMatch = Boolean(
+                  normalizedLocality &&
+                  (name === normalizedLocality ||
+                    name.includes(normalizedLocality) ||
+                    aliases.some(
+                      (a) =>
+                        a === normalizedLocality ||
+                        a.includes(normalizedLocality),
+                    )),
+                );
+                return pinMatch || nameMatch;
+              });
+            } catch {
+              matchingLocalities = [];
+            }
+          }
+
+          const allowedLocalityIds = new Set<string>(
+            matchingLocalities.map((loc: any) => String(loc.id)),
+          );
+          const allowedLocalityNames = new Set<string>(
+            [
+              activeLocality,
+              ...matchingLocalities.map((loc: any) => String(loc.name || '')),
+              ...matchingLocalities.flatMap((loc: any) =>
+                Array.isArray(loc.aliases) ? loc.aliases : [],
+              ),
+            ]
+              .map((v) => String(v || '').trim().toLowerCase())
+              .filter(Boolean),
+          );
+          const allowedPostalCodes = new Set<string>(
+            [
+              activePostal,
+              ...matchingLocalities.flatMap((loc: any) =>
+                Array.isArray(loc.postalCodes)
+                  ? loc.postalCodes.map((p: any) => String(p).trim())
+                  : [],
+              ),
+            ].filter(Boolean),
+          );
+
+          const cachedCards =
+            Array.isArray(metadata.uiPayload) && metadata.uiPayload.length > 0
+              ? metadata.uiPayload
+              : Array.isArray(metadata.lastPromptMeta?.uiPayload) &&
+                metadata.lastPromptMeta.uiPayload.length > 0
+                ? metadata.lastPromptMeta.uiPayload
+                : [];
+
+          const candidateVendors =
+            typeof businesses !== 'undefined' &&
+              Array.isArray(businesses) &&
+              businesses.length > 0
+              ? businesses
+              : cachedCards.length > 0
+                ? cachedCards
+                : await this.businessRepository.find({
+                  where: { isActive: true } as any,
+                  take: 25,
+                });
+
+          const hasLocationScope =
+            allowedPostalCodes.size > 0 ||
+            allowedLocalityIds.size > 0 ||
+            allowedLocalityNames.size > 0;
+
+          const filteredCards = candidateVendors.filter((vendor: any) => {
+            if (!hasLocationScope) return true;
+
+            const vendorPin = String(
+              vendor?.postalCode || vendor?.pincode || '',
+            ).trim();
+            const vendorLocalityId = String(vendor?.localityId || '').trim();
+            const vendorLocality = String(
+              vendor?.locality || vendor?.city || '',
+            )
+              .trim()
+              .toLowerCase();
+
+            if (vendorPin && allowedPostalCodes.has(vendorPin)) {
+              return true;
+            }
+            if (vendorLocalityId && allowedLocalityIds.has(vendorLocalityId)) {
+              return true;
+            }
+            if (vendorLocality && allowedLocalityNames.size > 0) {
+              return Array.from(allowedLocalityNames).some(
+                (loc) =>
+                  vendorLocality === loc ||
+                  vendorLocality.includes(loc) ||
+                  loc.includes(vendorLocality),
+              );
+            }
+            return false;
+          });
+
+          const seen = new Set<string>();
+          const finalVendorCards = filteredCards.filter((vendor: any) => {
+            const key = String(vendor?.id ?? vendor?.name ?? '').toLowerCase();
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+
+          const replyText =
+            finalVendorCards.length > 0
+              ? guardDecision.reply.message ||
+              'Sure—please select another provider from the list for your location:'
+              : 'No other verified providers were found for your current location. You can enter a different city or 6-digit PIN code to search again:';
+
+          const reply = `${replyText}\n\n*(IST: ${istTimeStr})*`;
+
+          lead.metadata = {
+            state: 'VENDOR_SELECTION',
+            extractedData,
+            uiComponentType: 'VENDOR_CARDS',
+            uiPayload: finalVendorCards,
+            quickReplies: [],
+            invalidAttempts: 0,
+            lastPromptMeta: this.buildLastPromptMeta(
+              'VENDOR_SELECTION',
+              [],
+              finalVendorCards,
+            ),
+          };
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({
+            sessionId,
+            sender: 'assistant',
+            content: reply,
+          });
+          return {
+            sessionId,
+            reply,
+            metadata: {
+              state: 'VENDOR_SELECTION',
+              extractedData,
+              uiComponentType: 'VENDOR_CARDS',
+              uiPayload: finalVendorCards,
+              quickReplies: [],
+            },
+          };
         } else if (guardDecision.targetState === 'BUSINESS_SERVICE_SELECTION') {
+          delete extractedData.availableServices;
           delete extractedData.selectedService;
+          delete extractedData.selectedServiceId;
+          delete extractedData.selectedServiceName;
+          delete extractedData.availableSlots;
+          delete extractedData.selectedSlot;
         }
 
         invalidAttempts = 0;
+
+        if (isPinOverride) {
+          const transition = await this.resolveStage1Transition({
+            verticalSlug: lead.verticalSlug,
+            verticalMeta,
+            businesses,
+            extractedData,
+            istTimeStr,
+          });
+
+          const switchPrefix = this.buildGracefulSwitchPrefix({
+            kind: 'pin',
+            nextValue: incomingPin,
+            hadPriorVendor,
+            hadPriorServiceOrSlot,
+          });
+
+          currentState = transition.state;
+          const reply = `${switchPrefix}${transition.reply}`;
+
+          const nextQuickReplies = transition.quickReplies ?? [];
+
+          lead.metadata = {
+            state: currentState,
+            extractedData,
+            uiComponentType: transition.uiComponentType ?? undefined,
+            uiPayload: transition.uiPayload ?? undefined,
+            quickReplies: nextQuickReplies,
+            invalidAttempts,
+            lastPromptMeta: this.buildLastPromptMeta(
+              currentState,
+              nextQuickReplies,
+              transition.uiPayload,
+            ),
+          };
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({
+            sessionId,
+            sender: 'assistant',
+            content: reply,
+            extractedData,
+          });
+          return {
+            sessionId,
+            reply,
+            metadata: {
+              state: currentState,
+              extractedData,
+              uiComponentType: transition.uiComponentType ?? undefined,
+              uiPayload: transition.uiPayload ?? undefined,
+              quickReplies: nextQuickReplies,
+            },
+          };
+        }
+
         const promptMap: Record<string, string> = {
           LOCALITY_PENDING: 'Sure—please enter your updated city, area, or PIN code:',
           VENDOR_SELECTION: 'Sure—please select another provider from the list:',
@@ -1107,6 +1402,8 @@ export class ChatService {
         lead.metadata = {
           state: currentState,
           extractedData,
+          uiComponentType: undefined,
+          uiPayload: undefined,
           quickReplies: nextQuickReplies,
           invalidAttempts,
           lastPromptMeta: this.buildLastPromptMeta(currentState, nextQuickReplies),
@@ -1721,6 +2018,20 @@ export class ChatService {
             };
           }
 
+          const previousVendorName = String(
+            extractedData.selectedVendorName || extractedData.selectedBusinessName || '',
+          ).trim();
+          const isVendorSwitch = Boolean(
+            previousVendorName && previousVendorName !== matchedVendor.name,
+          );
+          const vendorPrefix = isVendorSwitch
+            ? this.buildGracefulSwitchPrefix({
+              kind: 'vendor',
+              nextValue: matchedVendor.name,
+              previousValue: previousVendorName,
+            })
+            : `You selected **${matchedVendor.name}**. `;
+
           extractedData.selectedVendorId = matchedVendor.id;
           extractedData.selectedVendorName = matchedVendor.name;
 
@@ -1744,7 +2055,7 @@ export class ChatService {
             activeQuickReplies = uniqueServices.map((s) =>
               s.basePrice ? `${s.name} (₹${s.basePrice})` : s.name,
             );
-            assistantReply = `You selected **${matchedVendor.name}**. Which service package would you like?\n\n*(IST: ${istTimeStr})*`;
+            assistantReply = `${vendorPrefix}Which service package would you like?\n\n*(IST: ${istTimeStr})*`;
             lead.metadata = {
               state: currentState,
               extractedData,
@@ -1775,7 +2086,9 @@ export class ChatService {
           });
 
           currentState = slotTransition.state;
-          assistantReply = slotTransition.reply;
+          assistantReply = isVendorSwitch
+            ? `${vendorPrefix}${slotTransition.reply}`
+            : slotTransition.reply;
           activeQuickReplies = slotTransition.quickReplies;
           lead.metadata = {
             state: currentState,
