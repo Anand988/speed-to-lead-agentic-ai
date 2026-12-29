@@ -92,6 +92,124 @@ export class ChatService {
       .trim();
   }
 
+  private formatPackageLabel(item: unknown): string {
+    if (typeof item === 'string') {
+      return item.trim();
+    }
+    if (!item || typeof item !== 'object') {
+      return '';
+    }
+
+    const obj = item as Record<string, any>;
+    const rawName =
+      obj.label ??
+      obj.name ??
+      obj.title ??
+      obj.serviceName ??
+      obj.packageName ??
+      '';
+    const name = String(rawName).trim();
+    if (!name || name === '[object Object]') {
+      return '';
+    }
+
+    const price = obj.price ?? obj.amount;
+    if (price !== undefined && price !== null && price !== '' && !/\(₹/.test(name)) {
+      const numeric = Number(price);
+      if (Number.isFinite(numeric)) {
+        return `${name} (₹${numeric.toFixed(2)})`;
+      }
+    }
+
+    return name;
+  }
+
+  private dedupeLabels(items: unknown[]): string[] {
+    if (!Array.isArray(items)) return [];
+
+    const seen = new Set<string>();
+    const result: string[] = [];
+
+    for (const item of items) {
+      const raw = this.formatPackageLabel(item);
+      if (!raw) continue;
+
+      const normalized = raw
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\(₹(\d+)\)/g, '(₹$1.00)');
+
+      const key = normalized.toLowerCase();
+      if (seen.has(key)) continue;
+
+      seen.add(key);
+      result.push(normalized);
+    }
+
+    return result;
+  }
+
+  private async resolveVendorPackages(
+    selectedVendorId: string | undefined,
+    extractedData: Record<string, any>,
+  ): Promise<string[]> {
+    const vendorId = String(selectedVendorId || '').trim();
+    const cachedByVendor =
+      vendorId &&
+        extractedData.vendorPackagesById &&
+        typeof extractedData.vendorPackagesById === 'object'
+        ? extractedData.vendorPackagesById[vendorId]
+        : undefined;
+
+    const rawItems: unknown[] = [];
+
+    if (vendorId && typeof (this as any).getVendorServicePackages === 'function') {
+      const catalogPackages = await (this as any).getVendorServicePackages(vendorId);
+      if (Array.isArray(catalogPackages) && catalogPackages.length > 0) {
+        rawItems.push(...catalogPackages);
+      }
+    }
+
+    if (rawItems.length === 0 && Array.isArray(cachedByVendor)) {
+      rawItems.push(...cachedByVendor);
+    }
+
+    if (rawItems.length === 0 && Array.isArray(extractedData.availableServices)) {
+      rawItems.push(...extractedData.availableServices);
+    }
+
+    const deduped = this.dedupeLabels(rawItems);
+
+    if (vendorId && deduped.length > 0) {
+      extractedData.vendorPackagesById = {
+        ...(extractedData.vendorPackagesById &&
+          typeof extractedData.vendorPackagesById === 'object'
+          ? extractedData.vendorPackagesById
+          : {}),
+        [vendorId]: deduped,
+      };
+    }
+
+    return deduped;
+  }
+
+  private sanitizeQuickReplies(items: unknown[]): string[] {
+    if (!Array.isArray(items)) return [];
+    const seen = new Set<string>();
+    const clean: string[] = [];
+
+    for (const item of items) {
+      const label = this.formatPackageLabel(item);
+      if (!label) continue;
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      clean.push(label);
+    }
+
+    return clean;
+  }
+
   private toGuardState(rawState: string): ChatState {
     switch (rawState) {
       case 'DISCOVERY':
@@ -1326,12 +1444,63 @@ export class ChatService {
             },
           };
         } else if (guardDecision.targetState === 'BUSINESS_SERVICE_SELECTION') {
-          delete extractedData.availableServices;
+          // Preserve location + selectedVendorId/Name; clear service & slot downstream state
           delete extractedData.selectedService;
           delete extractedData.selectedServiceId;
           delete extractedData.selectedServiceName;
           delete extractedData.availableSlots;
           delete extractedData.selectedSlot;
+          delete extractedData.awaitingContactDetails;
+
+          const activeVendorId =
+            extractedData.selectedVendorId ?? extractedData.vendorId ?? undefined;
+          const packages = await this.resolveVendorPackages(activeVendorId, extractedData);
+          const cleanPackages = this.dedupeLabels(packages);
+
+          if (activeVendorId && cleanPackages.length > 0) {
+            extractedData.vendorPackagesById = {
+              ...(extractedData.vendorPackagesById &&
+                typeof extractedData.vendorPackagesById === 'object'
+                ? extractedData.vendorPackagesById
+                : {}),
+              [String(activeVendorId)]: cleanPackages,
+            };
+          }
+
+          extractedData.availableServices = cleanPackages;
+          const vendorName = extractedData.selectedVendorName || 'your selected provider';
+          const reply = `Sure, let us update that step. Here are the available service packages for ${vendorName}:\n\n*(IST: ${istTimeStr})*`;
+          const lastPromptMeta = this.buildLastPromptMeta(
+            'BUSINESS_SERVICE_SELECTION',
+            cleanPackages,
+            cleanPackages,
+          );
+
+          lead.metadata = {
+            state: 'BUSINESS_SERVICE_SELECTION',
+            extractedData,
+            uiComponentType: 'QUICK_REPLIES',
+            uiPayload: cleanPackages,
+            quickReplies: cleanPackages,
+            invalidAttempts: 0,
+            lastPromptMeta,
+          };
+
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+
+          return {
+            sessionId,
+            reply,
+            metadata: {
+              state: 'BUSINESS_SERVICE_SELECTION',
+              extractedData,
+              uiComponentType: 'QUICK_REPLIES',
+              uiPayload: cleanPackages,
+              quickReplies: cleanPackages,
+              lastPromptMeta,
+            },
+          };
         }
 
         invalidAttempts = 0;
@@ -1643,6 +1812,67 @@ export class ChatService {
             quickReplies: activeQuickReplies,
           },
         };
+      }
+
+      // ... all guardDecision blocks finished above ...
+
+      const isPackageListQuestion =
+        /\b(where|show|list|view|see|get)\b.*\b(package|packages|service|services|options|menu)\b/i.test(
+          String(userMessage || ''),
+        );
+
+      if (currentState === 'BUSINESS_SERVICE_SELECTION' && isPackageListQuestion) {
+        const activeVendorId =
+          extractedData.selectedVendorId ?? extractedData.vendorId ?? undefined;
+        const packages = await this.resolveVendorPackages(activeVendorId, extractedData);
+        const cleanPackages = this.dedupeLabels(packages);
+
+        if (cleanPackages.length > 0) {
+          if (activeVendorId) {
+            extractedData.vendorPackagesById = {
+              ...(extractedData.vendorPackagesById &&
+                typeof extractedData.vendorPackagesById === 'object'
+                ? extractedData.vendorPackagesById
+                : {}),
+              [String(activeVendorId)]: cleanPackages,
+            };
+          }
+
+          extractedData.availableServices = cleanPackages;
+          const vendorName = extractedData.selectedVendorName || 'your selected provider';
+          const reply = `Here are the available service packages for ${vendorName}:\n\n*(IST: ${istTimeStr})*`;
+          const lastPromptMeta = this.buildLastPromptMeta(
+            'BUSINESS_SERVICE_SELECTION',
+            cleanPackages,
+            cleanPackages,
+          );
+
+          lead.metadata = {
+            state: 'BUSINESS_SERVICE_SELECTION',
+            extractedData,
+            uiComponentType: 'QUICK_REPLIES',
+            uiPayload: cleanPackages,
+            quickReplies: cleanPackages,
+            invalidAttempts: 0,
+            lastPromptMeta,
+          };
+
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({ sessionId, sender: 'assistant', content: reply });
+
+          return {
+            sessionId,
+            reply,
+            metadata: {
+              state: 'BUSINESS_SERVICE_SELECTION',
+              extractedData,
+              uiComponentType: 'QUICK_REPLIES',
+              uiPayload: cleanPackages,
+              quickReplies: cleanPackages,
+              lastPromptMeta,
+            },
+          };
+        }
       }
 
       switch (currentState) {
@@ -2046,19 +2276,67 @@ export class ChatService {
           const uniqueServices = dedupeServices(filteredServices);
 
           if (uniqueServices.length > 0) {
-            extractedData.availableServices = uniqueServices.map((s) => ({
+  const dedupedServices: typeof uniqueServices = [];
+  const seenServiceIds = new Set<string>();
+  const rawLabels: string[] = [];
+
+  for (const service of uniqueServices) {
+    const baseLabel = this.formatPackageLabel(service) || String(service?.name ?? '').trim();
+    const formattedLabel =
+      service?.basePrice !== undefined &&
+      service?.basePrice !== null &&
+      !/\(₹/.test(baseLabel)
+        ? `${baseLabel} (₹${Number(service.basePrice).toFixed(2)})`
+        : baseLabel;
+
+    if (!formattedLabel) continue;
+    rawLabels.push(formattedLabel);
+
+    const idKey = String(service?.id ?? formattedLabel).toLowerCase();
+    if (!seenServiceIds.has(idKey)) {
+      seenServiceIds.add(idKey);
+      dedupedServices.push(service);
+    }
+  }
+
+  const cleanQuickReplies = this.dedupeLabels(rawLabels);
+
+            const firstService = dedupedServices[0] as unknown;
+            const firstServiceVendorId =
+              firstService && typeof firstService === 'object' && 'vendorId' in firstService
+                ? (firstService as { vendorId?: unknown }).vendorId
+                : undefined;
+
+            const vendorId =
+              extractedData.selectedVendorId ??
+              extractedData.vendorId ??
+              firstServiceVendorId ??
+              undefined;
+
+            extractedData.availableServices = dedupedServices.map((s) => ({
               id: s.id,
               name: s.name,
               basePrice: s.basePrice,
             }));
+
+            if (vendorId) {
+              extractedData.vendorPackagesById = {
+                ...(extractedData.vendorPackagesById &&
+                  typeof extractedData.vendorPackagesById === 'object'
+                  ? extractedData.vendorPackagesById
+                  : {}),
+                [String(vendorId)]: cleanQuickReplies,
+              };
+            }
+
             currentState = 'SERVICE_SELECTION';
-            activeQuickReplies = uniqueServices.map((s) =>
-              s.basePrice ? `${s.name} (₹${s.basePrice})` : s.name,
-            );
+            activeQuickReplies = cleanQuickReplies;
             assistantReply = `${vendorPrefix}Which service package would you like?\n\n*(IST: ${istTimeStr})*`;
             lead.metadata = {
               state: currentState,
               extractedData,
+              uiComponentType: 'QUICK_REPLIES',
+              uiPayload: cleanQuickReplies,
               quickReplies: activeQuickReplies,
               invalidAttempts: 0,
               lastPromptMeta: this.buildLastPromptMeta(currentState, activeQuickReplies),
@@ -2073,7 +2351,13 @@ export class ChatService {
             return {
               sessionId,
               reply: assistantReply,
-              metadata: { state: currentState, extractedData, quickReplies: activeQuickReplies },
+              metadata: {
+                state: currentState,
+                extractedData,
+                uiComponentType: 'QUICK_REPLIES',
+                uiPayload: cleanQuickReplies,
+                quickReplies: activeQuickReplies,
+              },
             };
           }
 

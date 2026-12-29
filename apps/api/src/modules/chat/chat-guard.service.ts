@@ -209,10 +209,28 @@ export class ChatGuardService {
       };
     }
 
-    const explicitTarget = EXPLICIT_BACKTRACK_MAP[normalized];
-    const genericTarget = GENERIC_BACK_COMMANDS.has(normalized)
-      ? PARENT_STATE_MAP[state]
-      : undefined;
+    const normalizedBacktrack = String(normalized || '')
+      .replace(/\bre[-\s]+select\b/g, 'reselect')
+      .replace(/\b(i want to|i need to|can i|please|let me|could you)\b/g, ' ')
+      .replace(/\b(the|a|an)\b/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const hasServiceReselectVerbTarget =
+      /\b(change|switch|pick|select|reselect|choose|update|edit)\b(?:\s+\w+){0,3}?\s+\b(service|services|package|packages)\b/.test(
+        normalizedBacktrack,
+      );
+
+    const explicitTarget =
+      EXPLICIT_BACKTRACK_MAP[normalized] ??
+      EXPLICIT_BACKTRACK_MAP[normalizedBacktrack] ??
+      (hasServiceReselectVerbTarget ? 'BUSINESS_SERVICE_SELECTION' : undefined);
+
+    const genericTarget =
+      GENERIC_BACK_COMMANDS.has(normalized) || GENERIC_BACK_COMMANDS.has(normalizedBacktrack)
+        ? PARENT_STATE_MAP[state]
+        : undefined;
+
     const backtrackTarget = explicitTarget ?? genericTarget;
 
     if (backtrackTarget) {
