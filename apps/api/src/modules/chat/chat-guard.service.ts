@@ -76,6 +76,7 @@ const DEFAULT_STEP_EXAMPLES: Record<ChatState, string> = {
   EXPANSION_CAPTURE: 'Enter a valid 10-digit mobile number (e.g., "9876543210").',
   VENDOR_SELECTION: 'Tap one of the businesses above or type the business name.',
   BUSINESS_SERVICE_SELECTION: 'Tap one or more services above, then confirm your selection.',
+  SLOT_OFFER_PENDING: 'Tap "Book ASAP (Immediate Callback)" or "Pick a Time Slot", or enter your phone number.',
   SLOT_SELECTION: 'Tap an available time slot above or type a preferred date and time like "Tomorrow 10 AM".',
   CUSTOMER_DETAILS_PENDING: 'Share your name, 10-digit mobile number, and service address.',
   AWAITING_BUSINESS_CONFIRMATION: 'Your request is with the business. You can wait for confirmation or type "change business".',
@@ -97,8 +98,43 @@ const PARENT_STATE_MAP: Partial<Record<ChatState, BacktrackTargetState>> = {
   OTP_VERIFICATION_PENDING: 'CUSTOMER_DETAILS_PENDING',
 };
 
+const URGENT_INTENT_REGEX =
+  /\b(urgent|urgently|emergency|asap|right\s*now|immediately|today|same\s*day|within\s*\d+\s*(min|mins|minutes|hr|hrs|hours)|breakdown|leaking|flooding|sparking|no\s*power)\b/i;
+
+const SLOT_SKIP_REGEX =
+  /\b(skip|no\s*slot|any\s*time|whenever|later|call\s*me\s*asap|book\s*asap|immediate\s*callback|no\s*preference)\b/i;
+
+
 @Injectable()
 export class ChatGuardService {
+
+  detectUrgentIntent(text: string): boolean {
+    return URGENT_INTENT_REGEX.test(text);
+  }
+
+  isSlotSkipOrAsap(normalizedText: string): {
+    isAsap: boolean;
+    isSkip: boolean;
+  } {
+    const isAsap =
+      normalizedText === 'asap' ||
+      normalizedText === 'book asap' ||
+      normalizedText === 'book asap (immediate callback)' ||
+      normalizedText === 'immediate callback' ||
+      /\b(asap|immediately|right\s*now)\b/i.test(normalizedText);
+
+    const isSkip =
+      isAsap || SLOT_SKIP_REGEX.test(normalizedText);
+
+    return { isAsap, isSkip };
+  }
+
+  extractPhoneNumber(text: string): string | null {
+    const match = text.match(PHONE_NUMBER_REGEX);
+    return match ? match[1] : null;
+  }
+
+
   /**
    * Executes Layers 1, 2, and 3 synchronously at 0 LLM tokens.
    * Returns LLM_CLASSIFY_NEEDED only for coherent natural language that
@@ -735,6 +771,14 @@ export class ChatGuardService {
       'selectedBusinessName',
       'selectedServiceNames',
       'selectedSlotLabel',
+      'isUrgent',
+      'preferredSlot',
+      'slotPromptShown',
+      'slotDeclinedOrSkipped',
+      'isUrgent',
+      'preferredSlot',
+      'slotPromptShown',
+      'slotDeclinedOrSkipped',
     ];
     for (const key of keys) {
       if (collectedData[key] !== undefined && collectedData[key] !== null) {

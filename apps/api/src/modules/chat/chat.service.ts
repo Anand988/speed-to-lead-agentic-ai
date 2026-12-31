@@ -369,6 +369,7 @@ export class ChatService {
       EXPANSION_CAPTURE: 'CALLBACK_PHONE',
       VENDOR_SELECTION: 'BUSINESS_SELECTION',
       BUSINESS_SERVICE_SELECTION: 'SERVICE_SELECTION',
+      SLOT_OFFER_PENDING: 'SLOT_SELECTION',
       SLOT_SELECTION: 'SLOT_SELECTION',
       CUSTOMER_DETAILS_PENDING: 'CUSTOMER_DETAILS',
       AWAITING_BUSINESS_CONFIRMATION: 'NONE',
@@ -1011,6 +1012,13 @@ export class ChatService {
             extractedData.suggestedVerticalName = null;
           }
         }
+        // Snippet 1: Initial urgency capture (after entity/deterministic extraction)
+        if (this.chatGuardService.detectUrgentIntent(cleanedInitialMsg)) {
+          extractedData = {
+            ...extractedData,
+            isUrgent: true,
+          };
+        }
       }
     }
 
@@ -1147,6 +1155,14 @@ export class ChatService {
       // ------------------------------------------------------------------
       // TOPIC 1: 4-Layer Per-Turn Guardrails (Layers 1–3 at 0 LLM tokens)
       // ------------------------------------------------------------------
+
+      if (!extractedData.isUrgent && this.chatGuardService.detectUrgentIntent(userMessage)) {
+        extractedData = {
+          ...extractedData,
+          isUrgent: true,
+        };
+      }
+
       const guardDecision = this.chatGuardService.evaluateTurn({
         rawMessage: userMessage,
         state: effectiveGuardState,
@@ -1241,7 +1257,15 @@ export class ChatService {
         );
 
         currentState = this.fromBacktrackTarget(guardDecision.targetState);
-        extractedData = { ...(guardDecision.reply.updatedCollectedData || {}) };
+        if (guardDecision.reply?.clearCollectedData) {
+          extractedData = {};
+        }
+        if (guardDecision.reply?.updatedCollectedData) {
+          extractedData = {
+            ...extractedData,
+            ...guardDecision.reply.updatedCollectedData,
+          };
+        }
 
         const incomingPin = String(
           extractedData.postalCode || extractedData.locality || '',
@@ -2276,30 +2300,30 @@ export class ChatService {
           const uniqueServices = dedupeServices(filteredServices);
 
           if (uniqueServices.length > 0) {
-  const dedupedServices: typeof uniqueServices = [];
-  const seenServiceIds = new Set<string>();
-  const rawLabels: string[] = [];
+            const dedupedServices: typeof uniqueServices = [];
+            const seenServiceIds = new Set<string>();
+            const rawLabels: string[] = [];
 
-  for (const service of uniqueServices) {
-    const baseLabel = this.formatPackageLabel(service) || String(service?.name ?? '').trim();
-    const formattedLabel =
-      service?.basePrice !== undefined &&
-      service?.basePrice !== null &&
-      !/\(₹/.test(baseLabel)
-        ? `${baseLabel} (₹${Number(service.basePrice).toFixed(2)})`
-        : baseLabel;
+            for (const service of uniqueServices) {
+              const baseLabel = this.formatPackageLabel(service) || String(service?.name ?? '').trim();
+              const formattedLabel =
+                service?.basePrice !== undefined &&
+                  service?.basePrice !== null &&
+                  !/\(₹/.test(baseLabel)
+                  ? `${baseLabel} (₹${Number(service.basePrice).toFixed(2)})`
+                  : baseLabel;
 
-    if (!formattedLabel) continue;
-    rawLabels.push(formattedLabel);
+              if (!formattedLabel) continue;
+              rawLabels.push(formattedLabel);
 
-    const idKey = String(service?.id ?? formattedLabel).toLowerCase();
-    if (!seenServiceIds.has(idKey)) {
-      seenServiceIds.add(idKey);
-      dedupedServices.push(service);
-    }
-  }
+              const idKey = String(service?.id ?? formattedLabel).toLowerCase();
+              if (!seenServiceIds.has(idKey)) {
+                seenServiceIds.add(idKey);
+                dedupedServices.push(service);
+              }
+            }
 
-  const cleanQuickReplies = this.dedupeLabels(rawLabels);
+            const cleanQuickReplies = this.dedupeLabels(rawLabels);
 
             const firstService = dedupedServices[0] as unknown;
             const firstServiceVendorId =
@@ -2362,6 +2386,48 @@ export class ChatService {
           }
 
           // 0 unique services -> skip directly to SLOT_SELECTION
+
+          if (extractedData.isUrgent && !extractedData.slotPromptShown) {
+            extractedData = {
+              ...extractedData,
+              slotPromptShown: true,
+            };
+            currentState = 'SLOT_OFFER_PENDING';
+            activeQuickReplies = [
+              'Book ASAP (Immediate Callback)',
+              'Pick a Time Slot',
+            ];
+            assistantReply = `${vendorPrefix}Since this is urgent, would you like an **ASAP immediate callback** or prefer to **pick a time slot**?\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
+              ...metadata,
+              state: currentState,
+              extractedData,
+              uiComponentType: 'QUICK_REPLIES',
+              uiPayload: activeQuickReplies,
+              quickReplies: activeQuickReplies,
+              invalidAttempts: 0,
+              lastPromptMeta: this.buildLastPromptMeta(currentState, activeQuickReplies),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+              extractedData,
+            });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: {
+                state: currentState,
+                extractedData,
+                uiComponentType: 'QUICK_REPLIES',
+                uiPayload: activeQuickReplies,
+                quickReplies: activeQuickReplies,
+              },
+            };
+          }
+
           const slotTransition = await this.buildSlotSelectionTransition({
             vendorId: matchedVendor.id,
             vendorName: matchedVendor.name,
@@ -2407,7 +2473,150 @@ export class ChatService {
           };
         }
 
+        case 'SLOT_OFFER_PENDING': {
+          // 1. Direct phone-number bypass
+          const bypassPhone = this.chatGuardService.extractPhoneNumber(userMessage);
+          if (bypassPhone) {
+            extractedData = {
+              ...extractedData,
+              customerPhone: bypassPhone,
+              slotDeclinedOrSkipped: true,
+            };
+            currentState = 'CONTACT_PENDING';
+            activeQuickReplies = [];
+            assistantReply = `Got it—I've saved **${bypassPhone}** for your booking with **${extractedData.selectedVendorName ?? 'the provider'}**. Please share your full name to confirm:\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
+              ...metadata,
+              state: currentState,
+              extractedData,
+              quickReplies: [],
+              invalidAttempts: 0,
+              lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+              extractedData,
+            });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: { state: currentState, extractedData, quickReplies: [] },
+            };
+          }
+
+          // 2. "ASAP" / skip intent -> go straight to CONTACT_PENDING
+          if (this.chatGuardService.isSlotSkipOrAsap(userMessage)) {
+            extractedData = {
+              ...extractedData,
+              preferredSlot: 'ASAP',
+              slotDeclinedOrSkipped: true,
+            };
+            currentState = 'CONTACT_PENDING';
+            activeQuickReplies = [];
+            assistantReply = `Understood—we'll treat this as **ASAP**. Please share your full name and 10-digit mobile number so **${extractedData.selectedVendorName ?? 'the provider'}** can reach out immediately:\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
+              ...metadata,
+              state: currentState,
+              extractedData,
+              quickReplies: [],
+              invalidAttempts: 0,
+              lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+              extractedData,
+            });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: { state: currentState, extractedData, quickReplies: [] },
+            };
+          }
+
+          // 3. Otherwise -> user wants to pick a time slot
+          const slotTransition = await this.buildSlotSelectionTransition({
+            vendorId: String(extractedData.selectedVendorId ?? ''),
+            vendorName: String(extractedData.selectedVendorName ?? ''),
+            extractedData,
+            istTimeStr,
+          });
+
+          currentState = slotTransition.state;
+          assistantReply = slotTransition.reply;
+          activeQuickReplies = slotTransition.quickReplies;
+          lead.metadata = {
+            ...metadata,
+            state: currentState,
+            extractedData,
+            uiComponentType: slotTransition.uiComponentType,
+            uiPayload: slotTransition.uiPayload,
+            quickReplies: activeQuickReplies,
+            invalidAttempts: 0,
+            lastPromptMeta: this.buildLastPromptMeta(
+              currentState,
+              activeQuickReplies,
+              slotTransition.uiPayload,
+            ),
+          };
+          await this.leadRepository.save(lead);
+          await this.messageRepository.save({
+            sessionId,
+            sender: 'assistant',
+            content: assistantReply,
+            extractedData,
+          });
+          return {
+            sessionId,
+            reply: assistantReply,
+            metadata: {
+              state: currentState,
+              extractedData,
+              uiComponentType: slotTransition.uiComponentType,
+              uiPayload: slotTransition.uiPayload,
+              quickReplies: activeQuickReplies,
+            },
+          };
+        }
+
         case 'SLOT_SELECTION': {
+          const bypassPhone = this.chatGuardService.extractPhoneNumber(userMessage);
+          if (bypassPhone) {
+            extractedData = {
+              ...extractedData,
+              customerPhone: bypassPhone,
+              slotDeclinedOrSkipped: true,
+            };
+            currentState = 'CONTACT_PENDING';
+            activeQuickReplies = [];
+            assistantReply = `Got it—I've saved **${bypassPhone}** for your booking with **${extractedData.selectedVendorName ?? 'the provider'}**. Please share your full name to confirm:\n\n*(IST: ${istTimeStr})*`;
+            lead.metadata = {
+              ...metadata,
+              state: currentState,
+              extractedData,
+              quickReplies: [],
+              invalidAttempts: 0,
+              lastPromptMeta: this.buildLastPromptMeta(currentState, []),
+            };
+            await this.leadRepository.save(lead);
+            await this.messageRepository.save({
+              sessionId,
+              sender: 'assistant',
+              content: assistantReply,
+              extractedData,
+            });
+            return {
+              sessionId,
+              reply: assistantReply,
+              metadata: { state: currentState, extractedData, quickReplies: [] },
+            };
+          }
+
           const availableSlots: Stage2SlotOption[] = Array.isArray(extractedData.availableSlots)
             ? extractedData.availableSlots
             : [];
