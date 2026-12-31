@@ -6,6 +6,7 @@ export type ChatState =
   | 'EXPANSION_CAPTURE'
   | 'VENDOR_SELECTION'
   | 'BUSINESS_SERVICE_SELECTION'
+  | 'SLOT_OFFER_PENDING'
   | 'SLOT_SELECTION'
   | 'CUSTOMER_DETAILS_PENDING'
   | 'AWAITING_BUSINESS_CONFIRMATION'
@@ -37,6 +38,10 @@ export type CollectedDataKey =
   | 'selectedServiceNames'
   | 'selectedSlotId'
   | 'selectedSlotLabel'
+  | 'isUrgent'
+  | 'preferredSlot'
+  | 'slotPromptShown'
+  | 'slotDeclinedOrSkipped'
   | 'customerName'
   | 'customerPhone'
   | 'serviceAddress'
@@ -57,6 +62,10 @@ export interface CollectedData {
   selectedServiceNames?: string[];
   selectedSlotId?: string;
   selectedSlotLabel?: string;
+  isUrgent?: boolean;
+  preferredSlot?: string | null;
+  slotPromptShown?: boolean;
+  slotDeclinedOrSkipped?: boolean;
   customerName?: string;
   customerPhone?: string;
   serviceAddress?: string;
@@ -311,6 +320,9 @@ export const BACKTRACK_DOWNSTREAM_KEYS: Record<
     'selectedServiceNames',
     'selectedSlotId',
     'selectedSlotLabel',
+    'preferredSlot',
+    'slotPromptShown',
+    'slotDeclinedOrSkipped',
   ],
   SLOT_SELECTION: ['selectedSlotId', 'selectedSlotLabel'],
   CUSTOMER_DETAILS_PENDING: [
